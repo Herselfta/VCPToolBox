@@ -6,7 +6,7 @@
   "description": "周期唤醒 Agent 执行巡检，无事静默，有事通过 AgentMessage 推送。",
   "author": "VCP",
   "pluginType": "hybridservice",
-  "entryPoint": { "type": "nodejs", "command": "node AgentHeartbeat.js" },
+  "entryPoint": { "script": "AgentHeartbeat.js" },
   "communication": { "protocol": "direct", "timeout": 15000 },
   "configSchema": {
     "HEARTBEAT_ENABLED": { "type": "boolean", "default": false },

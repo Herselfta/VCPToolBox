@@ -7,6 +7,7 @@ const lockfile = require('proper-lockfile');
 const ROOT = __dirname;
 const BLOCKED_TOOLS = new Set(['AgentAssistant', 'AgentHeartbeat', 'AgentMessage']);
 const DEFAULTS = { enabled: false, interval: 30, start: '08:00', end: '23:00', maxRun: 600, maxSummary: 1200, maxNotification: 1200, retry: 5, maxFailures: 3, history: 100 };
+const DEFAULT_CHECKLIST = '# 心跳清单\n\n<!-- 仅标题/注释不会触发模型调用；在下方添加真实巡检条目后再启用 -->\n';
 let cfg = { ...DEFAULTS, agents: {} };
 let deps = {};
 let timers = new Map();
@@ -22,6 +23,15 @@ const trim = (v, n) => String(v || '').replace(/```[\s\S]*?```/g, '').trim().sli
 const hash = v => crypto.createHash('sha256').update(v).digest('hex');
 const atomicWrite = async (file, value) => { const tmp = `${file}.tmp-${process.pid}-${Date.now()}`; await fsp.writeFile(tmp, JSON.stringify(value, null, 2)); await fsp.rename(tmp, file); };
 const validTime = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+/** Agent 名 = AgentAssistant.chineseName；允许中文/点号，禁止路径分隔与空控制符。 */
+const isValidAgentName = name => typeof name === 'string' && name.length >= 1 && name.length <= 100 && !/[\\/\0\n\r\t]/.test(name) && name !== '.' && name !== '..';
+const heartbeatsRoot = () => path.resolve(ROOT, 'heartbeats');
+function resolveHeartbeatFile(name) {
+  if (!isValidAgentName(name)) throw Object.assign(new Error('Invalid agent name'), { status: 400 });
+  const file = path.resolve(heartbeatsRoot(), `${name}.md`);
+  if (!file.startsWith(heartbeatsRoot() + path.sep)) throw Object.assign(new Error('Invalid path'), { status: 400 });
+  return file;
+}
 const parseMinutes = v => { const [h, m] = v.split(':').map(Number); return h * 60 + m; };
 const isChecklistEmpty = value => !String(value || '').replace(/^\s*#.*$/gm, '').replace(/<!--[\s\S]*?-->/g, '').trim();
 function zonedMinutes(date, timezone) { try { const parts = new Intl.DateTimeFormat('en-GB', { timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(date); return Number(parts.find(x => x.type === 'hour').value) * 60 + Number(parts.find(x => x.type === 'minute').value); } catch (_) { return date.getHours() * 60 + date.getMinutes(); } }
@@ -51,9 +61,73 @@ function readPluginConfig() {
   let json = {}; try { json = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8')); } catch (_) {}
   const e = k => injectedConfig[k] ?? process.env[k];
   cfg = { ...DEFAULTS, enabled: bool(e('HEARTBEAT_ENABLED') ?? DEFAULTS.enabled), interval: clamp(e('HEARTBEAT_DEFAULT_INTERVAL_MINUTES'), 5, 1440, 30), start: e('HEARTBEAT_DEFAULT_ACTIVE_START') || DEFAULTS.start, end: e('HEARTBEAT_DEFAULT_ACTIVE_END') || DEFAULTS.end, maxRun: clamp(e('HEARTBEAT_MAX_RUN_SECONDS'), 1, 86400, 600), maxSummary: clamp(e('HEARTBEAT_MAX_SUMMARY_CHARS'), 100, 10000, 1200), maxNotification: clamp(e('HEARTBEAT_MAX_NOTIFICATION_CHARS'), 100, 10000, 1200), retry: clamp(e('HEARTBEAT_RETRY_MINUTES'), 1, 1440, 5), maxFailures: clamp(e('HEARTBEAT_MAX_CONSECUTIVE_FAILURES'), 1, 100, 3), history: clamp(e('HEARTBEAT_RUN_HISTORY_LIMIT'), 1, 1000, 100), stateDir: path.resolve(ROOT, e('HEARTBEAT_STATE_DIR') || 'state'), agents: {} };
-  for (const [name, raw] of Object.entries(json.agents || {})) cfg.agents[name] = normalizeAgent(raw);
+  for (const [name, raw] of Object.entries(json.agents || {})) {
+    if (!isValidAgentName(name)) continue;
+    cfg.agents[name] = normalizeAgent(raw, name);
+  }
 }
-function normalizeAgent(raw = {}) { return { enabled: raw.enabled !== false, heartbeatFile: raw.heartbeatFile || '', intervalMinutes: clamp(raw.intervalMinutes, 5, 1440, cfg.interval), activeHours: { start: raw.activeHours?.start || cfg.start, end: raw.activeHours?.end || cfg.end, timezone: raw.activeHours?.timezone || 'Asia/Shanghai' }, allowedTools: [...new Set((raw.allowedTools || []).filter(t => /^[A-Za-z0-9_-]+$/.test(t) && !BLOCKED_TOOLS.has(t)))], maxNotificationsPerRun: 1 }; }
+function normalizeAgent(raw = {}, name = '') {
+  const tools = [...new Set((raw.allowedTools || []).filter(t => /^[A-Za-z0-9_-]+$/.test(t) && !BLOCKED_TOOLS.has(t)))];
+  return {
+    enabled: raw.enabled !== false,
+    heartbeatFile: (isValidAgentName(name) ? `heartbeats/${name}.md` : (raw.heartbeatFile || '')),
+    intervalMinutes: clamp(raw.intervalMinutes, 5, 1440, cfg.interval),
+    activeHours: { start: raw.activeHours?.start || cfg.start, end: raw.activeHours?.end || cfg.end, timezone: raw.activeHours?.timezone || 'Asia/Shanghai' },
+    allowedTools: tools,
+    maxNotificationsPerRun: clamp(raw.maxNotificationsPerRun, 1, 10, 1)
+  };
+}
+function knownAssistantNames() {
+  const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
+  return new Set((assistant?.listAgents?.() || []).map(a => a.name).filter(isValidAgentName));
+}
+function listAvailableAgents() {
+  const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
+  if (!assistant?.listAgents) return { agents: [], configured: Object.keys(cfg.agents) };
+  const configured = new Set(Object.keys(cfg.agents));
+  const agents = assistant.listAgents()
+    .filter(a => isValidAgentName(a.name))
+    .map(a => ({
+      name: a.name,
+      baseName: a.baseName,
+      modelId: a.modelId,
+      description: a.description || '',
+      configured: configured.has(a.name),
+      enabled: !!cfg.agents[a.name]?.enabled
+    }))
+    .sort((a, b) => Number(a.configured) - Number(b.configured) || a.name.localeCompare(b.name, 'zh'));
+  return { agents, configured: [...configured] };
+}
+async function ensureAgent(name, options = {}) {
+  if (!isValidAgentName(name)) throw Object.assign(new Error('Invalid agent name'), { status: 400 });
+  const known = knownAssistantNames();
+  if (!known.has(name)) throw Object.assign(new Error(`Unknown AgentAssistant agent: ${name}`), { status: 404 });
+  const existing = getConfig();
+  const defaults = {
+    enabled: options.enabled !== false,
+    intervalMinutes: options.intervalMinutes ?? cfg.interval,
+    activeHours: {
+      start: options.activeHours?.start || cfg.start,
+      end: options.activeHours?.end || cfg.end,
+      timezone: options.activeHours?.timezone || 'Asia/Shanghai'
+    },
+    allowedTools: Array.isArray(options.allowedTools)
+      ? options.allowedTools
+      : ['TimedTaskQuery', 'DailyNoteSearcher', 'ChromeBridge'].filter(t => deps.pluginManager?.getPlugin(t)),
+    maxNotificationsPerRun: options.maxNotificationsPerRun ?? 1
+  };
+  const created = !existing.agents[name];
+  existing.agents[name] = normalizeAgent({ ...defaults, ...(existing.agents[name] || {}), ...(options.force ? defaults : {}) }, name);
+  if (options.enabled === false) existing.agents[name].enabled = false;
+  if (options.enabled === true) existing.agents[name].enabled = true;
+  await atomicWrite(path.join(ROOT, 'config.json'), { version: 1, agents: existing.agents });
+  const file = resolveHeartbeatFile(name);
+  await fsp.mkdir(heartbeatsRoot(), { recursive: true });
+  try { await fsp.access(file); }
+  catch (_) { await fsp.writeFile(file, DEFAULT_CHECKLIST.replace('# 心跳清单', `# ${name} 心跳清单`), 'utf8'); }
+  await reloadConfig();
+  return { created, agent: getStatus().agents.find(a => a.name === name) || null, available: listAvailableAgents() };
+}
 function schedule(name, delay) { if (timers.has(name)) clearTimeout(timers.get(name)); if (stopping || !cfg.enabled || !cfg.agents[name]?.enabled) return; const t = setTimeout(() => run(name, 'interval').catch(() => {}), Math.max(0, delay)); t.unref?.(); timers.set(name, t); }
 function scheduleNext(name, minutes) { const agent = cfg.agents[name]; if (!agent) return; const when = nextActive(agent, new Date(Date.now() + minutes * 60000)); stateFor(name).nextDueAt = when.toISOString(); saveState(name).catch(() => {}); schedule(name, Math.max(0, when.getTime() - Date.now())); }
 async function run(name, reason = 'interval', force = false, requestedRunId = null) {
@@ -105,5 +179,29 @@ async function shutdown() { stopping = true; for (const t of timers.values()) cl
 async function processToolCall(args = {}) { const command = String(args.command || args.action || 'status').toLowerCase(); const name = args.agentName || args.agent_name; if (command === 'status') return getStatus(); if (command === 'reload') return reloadConfig(); if (!name || !cfg.agents[name]) throw new Error('Unknown agent'); if (command === 'trigger') return run(name, args.reason || 'manual', true); if (command === 'enable' || command === 'disable') { const config = getConfig(); config.agents[name].enabled = command === 'enable'; await atomicWrite(path.join(ROOT, 'config.json'), config); await reloadConfig(); if (command === 'enable') { stateFor(name).consecutiveFailures = 0; scheduleNext(name, cfg.agents[name].intervalMinutes); } return getStatus().agents.find(a => a.name === name); } throw new Error(`Unknown command: ${command}`); }
 function triggerAsync(name, reason = 'manual', force = true) { if (running.has(name) || queued.has(name)) return null; const runId = `hb-${Date.now()}-${hash(name).slice(0, 6)}`; queued.add(name); setImmediate(() => run(name, reason, force, runId).catch(() => { queued.delete(name); })); return runId; }
 function getConfig() { return { version: 1, agents: JSON.parse(JSON.stringify(cfg.agents)) }; }
-async function writeConfig(value) { const agents = {}; const assistant = deps.pluginManager?.getServiceModule('AgentAssistant'); const known = new Set(assistant?.listAgents?.().map(a => a.name) || []); for (const [name, raw] of Object.entries(value?.agents || {})) { if (!known.has(name)) throw new Error(`Unknown AgentAssistant agent: ${name}`); if (!Number.isFinite(Number(raw.intervalMinutes)) || Number(raw.intervalMinutes) < 5 || Number(raw.intervalMinutes) > 1440) throw new Error(`Invalid intervalMinutes for ${name}`); if (!validTime(raw.activeHours?.start) || !validTime(raw.activeHours?.end)) throw new Error(`Invalid active hours for ${name}`); try { new Intl.DateTimeFormat('en', { timeZone: raw.activeHours.timezone }).format(); } catch (_) { throw new Error(`Invalid timezone for ${name}`); } const item = normalizeAgent(raw); for (const tool of item.allowedTools) if (!deps.pluginManager?.getPlugin(tool)) throw new Error(`Unknown tool: ${tool}`); agents[name] = item; } await atomicWrite(path.join(ROOT, 'config.json'), { version: 1, agents }); return reloadConfig(); }
-module.exports = { initialize, shutdown, processToolCall, triggerNow: (n, r) => run(n, r || 'manual', true), triggerAsync, isRunning: n => running.has(n) || queued.has(n), getStatus, getAgentStatus: n => getStatus().agents.find(a => a.name === n) || null, listRuns: (n, limit = 100) => (stateFor(n).runs || []).slice(0, limit), reloadConfig, getConfig, writeConfig, _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive } };
+async function writeConfig(value) {
+  const agents = {};
+  const known = knownAssistantNames();
+  for (const [name, raw] of Object.entries(value?.agents || {})) {
+    if (!isValidAgentName(name)) throw new Error(`Invalid agent name: ${name}`);
+    if (!known.has(name)) throw new Error(`Unknown AgentAssistant agent: ${name}`);
+    if (!Number.isFinite(Number(raw.intervalMinutes)) || Number(raw.intervalMinutes) < 5 || Number(raw.intervalMinutes) > 1440) throw new Error(`Invalid intervalMinutes for ${name}`);
+    if (!validTime(raw.activeHours?.start) || !validTime(raw.activeHours?.end)) throw new Error(`Invalid active hours for ${name}`);
+    try { new Intl.DateTimeFormat('en', { timeZone: raw.activeHours.timezone }).format(); } catch (_) { throw new Error(`Invalid timezone for ${name}`); }
+    const item = normalizeAgent(raw, name);
+    for (const tool of item.allowedTools) if (!deps.pluginManager?.getPlugin(tool)) throw new Error(`Unknown tool: ${tool}`);
+    agents[name] = item;
+  }
+  await atomicWrite(path.join(ROOT, 'config.json'), { version: 1, agents });
+  return reloadConfig();
+}
+module.exports = {
+  initialize, shutdown, processToolCall,
+  triggerNow: (n, r) => run(n, r || 'manual', true), triggerAsync,
+  isRunning: n => running.has(n) || queued.has(n),
+  getStatus, getAgentStatus: n => getStatus().agents.find(a => a.name === n) || null,
+  listRuns: (n, limit = 100) => (stateFor(n).runs || []).slice(0, limit),
+  reloadConfig, getConfig, writeConfig,
+  listAvailableAgents, ensureAgent, isValidAgentName,
+  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName }
+};

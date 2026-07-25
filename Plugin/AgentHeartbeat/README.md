@@ -2,9 +2,35 @@
 
 周期性唤醒已配置的 Agent 执行 Markdown 巡检清单。插件默认关闭，不会自动消耗模型额度。
 
-1. 将 `config.env.example` 复制为 `config.env` 并设置 `HEARTBEAT_ENABLED=true`。
-2. 将 `config.json.example` 复制为 `config.json`，Agent 名称须与 AgentAssistant 配置一致。
-3. 在 `heartbeats/` 中创建对应 Markdown 清单。
-4. 在管理面板的“Agent 心跳”页面启用、编辑或手动触发。
+## 快速开始
 
-每轮使用临时 AgentAssistant 会话，仅注入显式白名单工具。`AgentAssistant`、`AgentHeartbeat` 和 `AgentMessage` 永远不会注入模型；通知由运行器直接投递，仍经过 VCP 原有工具执行链路。
+1. 将 `config.env.example` 复制为 `config.env`，设置 `HEARTBEAT_ENABLED=true`。
+2. 在管理面板打开 **Agent 心跳** 页面，从「可添加」列表一键启用目标 Agent（推荐）。
+3. 或手动：将 `config.json.example` 复制为 `config.json`，把 `YourAgentName` 换成真实名称；将 `heartbeats/YourAgentName.md.example` 复制为 `heartbeats/<名称>.md`。
+4. 编辑清单、调整间隔/活跃时段/工具白名单，或手动触发巡检。
+
+## Agent 名称必须一致
+
+心跳配置的 **键名**、清单文件名 `heartbeats/<名称>.md`、以及运行时 `agent_name` / `Maid` **必须等于** AgentAssistant 注册的 `chineseName`。
+
+| 来源 | 是否可用作心跳名 |
+| --- | --- |
+| AgentAssistant 的 `chineseName`（`AGENT_<base>_CHINESE_NAME` 或本地 `config.json`） | ✅ 唯一正确来源 |
+| `Agent/*.txt` 文件名 | ❌ 不是运行时名称 |
+| VCPChat 会话标题 | ❌ 无关 |
+
+可用名称以 `AgentAssistant.listAgents()` 返回的 `name` 字段为准。管理面板会列出已加载但尚未配置心跳的 Agent，避免手写拼错。
+
+示例：`I.R.I.S.`、`小爱` 等含点号或中文的名称均合法；路径穿越字符（`/`、`\`、`..`）会被拒绝。
+
+## 行为说明
+
+- 每轮使用独立的 `temporary_contact` AgentAssistant 会话，`session_id` 固定为 `heartbeat:<名称>`，不污染主对话历史。
+- 仅注入该 Agent 显式配置的工具白名单；`AgentAssistant`、`AgentHeartbeat`、`AgentMessage` 永远不会注入模型。
+- 模型若只回复 `HEARTBEAT_OK`（可被 Markdown 包裹），保持静默；有事项则经 `AgentMessage` 推送，并按内容哈希去重。
+- 通知投递失败会写入 `pendingDelivery`，下轮优先重投。
+- 连续失败达到上限后自动暂停该 Agent 的调度。
+
+## 配置项
+
+见 `config.env.example` 与 `config.json.example`。全局开关 `HEARTBEAT_ENABLED` 目前仅由 `config.env` / 插件配置注入控制；页面展示状态，不在页内切换全局开关。
