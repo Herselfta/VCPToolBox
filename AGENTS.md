@@ -152,3 +152,17 @@ Plugin/ 目录中部分插件因规模或复杂度较高（多文件、多层子
 - [docs/FRONTEND_COMPONENTS.md](./docs/FRONTEND_COMPONENTS.md) — AdminPanel 与前端集成
 - [docs/SEMANTIC_MODEL_ROUTER.md](./docs/SEMANTIC_MODEL_ROUTER.md) — 语义模型路由
 - [docs/TECHNICAL_LITE.md](./docs/TECHNICAL_LITE.md) — README 与完整文档之间的轻量技术地图
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in this repo's GitHub Issues (via `gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Canonical roles map 1:1 to label strings (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: root `CONTEXT.md` + `docs/adr/`. See `docs/agents/domain.md`.
