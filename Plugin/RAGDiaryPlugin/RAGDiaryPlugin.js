@@ -4297,11 +4297,11 @@ class RAGDiaryPlugin {
             return null;
         }
 
-        const apiKey = process.env.API_Key;
-        const apiUrl = process.env.API_URL;
+        const apiKey = process.env.EMBEDDING_API_KEY || process.env.API_Key;
+        const apiUrl = process.env.EMBEDDING_API_URL || process.env.API_URL;
 
         if (!apiKey || !apiUrl) {
-            console.error('[RAGDiaryPlugin] Embedding API credentials not configured (API_Key / API_URL).');
+            console.error('[RAGDiaryPlugin] Embedding API credentials not configured (EMBEDDING_API_KEY/URL or API_Key/URL).');
             return null;
         }
 
