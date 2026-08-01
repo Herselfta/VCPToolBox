@@ -242,6 +242,10 @@ class ContextFoldingV2 {
             const foldedFloors = [];
             let asyncTriggered = 0;
 
+            // 🌟 批量预取候选块向量：先把所有 cache miss 的 assistant_candidate 一次性批量向量化，
+            //    回填预计算 Map，后面循环逐个读 Map，避免“178 个候选块 = 178 次单发 embedding”打穿 10 RPM 服务商。
+            const prefetchedVectors = await this._prefetchCandidateVectors(candidates, messages, bridge, store);
+
             for (const candidate of candidates) {
                 const msg = newMessages[candidate.index];
                 const content = this._getContent(msg);
@@ -265,7 +269,11 @@ class ContextFoldingV2 {
                 if (entry && entry.vector) {
                     blockVector = entry.vector;
                 } else {
-                    blockVector = await this._embedTextForFolding(sanitized, bridge, 'assistant_candidate');
+                    // 🌟 优先从批量预取结果取向量（已统一批量计算），取不到才单个兜底
+                    blockVector = prefetchedVectors ? (prefetchedVectors.get(hash) || null) : null;
+                    if (!blockVector) {
+                        blockVector = await this._embedTextForFolding(sanitized, bridge, 'assistant_candidate');
+                    }
                     if (blockVector) {
                         store.upsertVector(hash, {
                             textPreview: sanitized.substring(0, 80),
@@ -365,10 +373,15 @@ class ContextFoldingV2 {
         // 向量化
         // ContextFoldingV2 在 RAGDiaryPlugin 之后执行：先尝试精确缓存，再尝试高阈值 fuzzy 复用 RAG 刚生成的近似向量，
         // 最后才触发 Embedding API，避免“最新 AI 发言仅有微小文本差异却重复向量化”。
-        const [userVec, aiVec] = await Promise.all([
-            sanitizedUser ? this._embedTextForFolding(sanitizedUser, bridge, 'user_context') : null,
-            sanitizedAi ? this._embedTextForFolding(sanitizedAi, bridge, 'assistant_context') : null
-        ]);
+        // 🌟 批量折叠嵌入：user/AI 都先查缓存/fuzzy（不触发网络），只有真正未命中的文本才收进一次 embedBatch 批量请求，
+        //    大幅减少“每轮 2 个单发”的 embedding 调用（10 RPM 服务商不可被打穿）。
+        const [userVec, aiVec] = await this._embedTextsForFoldingBulk(
+            [
+                { text: sanitizedUser, label: 'user_context' },
+                { text: sanitizedAi, label: 'assistant_context' }
+            ],
+            bridge
+        );
 
         // 加权平均（默认 user 0.7, AI 0.3，可通过 rag_params.json 的 ContextFoldingV2.contextWeights 调整）
         const weights = this.hotParams.contextWeights || [0.7, 0.3];
@@ -376,6 +389,131 @@ class ContextFoldingV2 {
             [userVec, aiVec].filter(Boolean),
             userVec && aiVec ? weights : [1.0]
         );
+    }
+
+    /**
+     * 🌟 批量预取候选块向量：遍历所有候选 assistant 块，计算出每个块经净化后的正文文本与哈希，
+     * 对未命中 FoldingStore 缓存的块，先检查精确/fuzzy 缓存（不触发网络），
+     * 剩余真正未命中的文本合并成一次 bridge.embedBatch 批量请求。
+     * 返回 Map<hash, vector>，供折叠循环逐个查询，避免逐块单发 embedding。
+     * 保持与原单发路径完全一致的缓存/模糊复用语义（store → 精确 → fuzzy → API）。
+     */
+    async _prefetchCandidateVectors(candidates, messages, bridge, store) {
+        const map = new Map();
+        if (!bridge || !Array.isArray(candidates) || candidates.length === 0) return map;
+
+        const missing = []; // { hash, text }
+        const seen = new Set();
+
+        for (const candidate of candidates) {
+            const msg = messages[candidate.index];
+            const content = this._getContent(msg);
+            if (!content || content.startsWith(FOLDING_PREFIX)) continue;
+            const sanitized = bridge.sanitize(this._sanitizeOneRingMarkers(content), 'assistant');
+            if (!sanitized || sanitized.length < 10) continue;
+            const hash = store.hashContent(sanitized);
+
+            // 已在 store 缓存或本次已收集 → 跳过
+            const entry = store.getEntry(hash);
+            if (entry && entry.vector) continue;
+            if (seen.has(hash)) continue;
+            seen.add(hash);
+
+            // 精确缓存命中（不触发网络）
+            if (typeof bridge.getEmbeddingFromCache === 'function') {
+                const exact = bridge.getEmbeddingFromCache(sanitized);
+                if (exact) { map.set(hash, exact); continue; }
+            }
+
+            // 高阈值 fuzzy 复用（不触发网络）——与单发路径同语义
+            if (typeof bridge.getFuzzyEmbeddingFromCache === 'function') {
+                const fuzzy = bridge.getFuzzyEmbeddingFromCache(sanitized, this._getFuzzyEmbeddingOptions());
+                if (fuzzy && fuzzy.vector) {
+                    map.set(hash, fuzzy.vector);
+                    continue;
+                }
+            }
+
+            missing.push({ hash, text: sanitized });
+        }
+
+        if (missing.length > 0) {
+            const texts = missing.map((item) => item.text);
+            let vectors = null;
+            if (typeof bridge.embedBatch === 'function') {
+                vectors = await bridge.embedBatch(texts);
+            } else if (typeof bridge.embedText === 'function') {
+                vectors = [];
+                for (const text of texts) vectors.push(await bridge.embedText(text));
+            }
+            if (Array.isArray(vectors)) {
+                missing.forEach((item, i) => {
+                    const vec = vectors[i];
+                    if (Array.isArray(vec)) map.set(item.hash, vec);
+                });
+            }
+        }
+
+        return map;
+    }
+
+    /**
+     * 🌟 批量折叠嵌入：对多个待嵌入文本先做「精确缓存 → fuzzy 复用」两层命中检查（均不触发网络），
+     * 只有真正未命中的文本才收进一次 bridge.embedBatch 批量请求。
+     * 返回与输入 items 严格等长的向量数组（未命中且失败的项为 null）。
+     * 保留 _embedTextForFolding 的全部复用语义，但把“必须走 API 的部分”合并为一次请求，
+     * 显著减少每轮 2 个单发对 10 RPM 服务商的压力。
+     */
+    async _embedTextsForFoldingBulk(items, bridge) {
+        const result = new Array(items.length).fill(null);
+        if (!bridge) return result;
+
+        const missingIndices = [];
+        const missingTexts = [];
+
+        items.forEach((item, i) => {
+            const text = item && (typeof item === 'string' ? item : item.text);
+            const label = item && item.label ? item.label : 'unknown';
+            if (!text || typeof text !== 'string') return;
+
+            // 1. 精确缓存命中（不触发网络）
+            if (typeof bridge.getEmbeddingFromCache === 'function') {
+                const exact = bridge.getEmbeddingFromCache(text);
+                if (exact) { result[i] = exact; return; }
+            }
+
+            // 2. 高阈值 fuzzy 复用（不触发网络）
+            if (typeof bridge.getFuzzyEmbeddingFromCache === 'function') {
+                const fuzzy = bridge.getFuzzyEmbeddingFromCache(text, this._getFuzzyEmbeddingOptions());
+                if (fuzzy && fuzzy.vector) {
+                    console.log(
+                        `[ContextFoldingV2] Fuzzy embedding cache hit (${label}): ` +
+                        `sim=${fuzzy.similarity.toFixed(4)}, len=${text.length}/${fuzzy.length}`
+                    );
+                    result[i] = fuzzy.vector;
+                    return;
+                }
+            }
+
+            // 3. 确需走 API：记录进待批量集合
+            missingIndices.push(i);
+            missingTexts.push(text);
+        });
+
+        // 只有真正未命中才触发一次批量请求
+        if (missingTexts.length > 0 && typeof bridge.embedBatch === 'function') {
+            const vecs = await bridge.embedBatch(missingTexts);
+            vecs.forEach((vec, j) => {
+                if (vec) result[missingIndices[j]] = vec;
+            });
+        } else if (missingTexts.length > 0 && typeof bridge.embedText === 'function') {
+            // 兜底：bridge 不支持 embedBatch 时逐个单发
+            for (let j = 0; j < missingTexts.length; j++) {
+                result[missingIndices[j]] = await bridge.embedText(missingTexts[j]);
+            }
+        }
+
+        return result;
     }
 
     async _embedTextForFolding(text, bridge, label = 'unknown') {

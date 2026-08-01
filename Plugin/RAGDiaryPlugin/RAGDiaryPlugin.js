@@ -1304,10 +1304,12 @@ class RAGDiaryPlugin {
             const config = this.ragParams?.RAGDiaryPlugin || {};
             const mainWeights = config.mainSearchWeights || [0.7, 0.3]; // 默认 用户0.7 : AI 0.3
 
-            const [userVector, aiVector] = await Promise.all([
-                userContent ? this.getSingleEmbeddingCached(userContent) : Promise.resolve(null),
-                aiContent ? this.getSingleEmbeddingCached(aiContent) : Promise.resolve(null)
-            ]);
+            // 🌟 批量合并：把用户/AI 意图文本收进一个批次，一次请求发完（减轻 10 RPM 压力）。
+            // getBatchEmbeddingsCached 保证返回与输入严格等长的数组，空/null 文本位置保持 null，
+            // 因此 [userContent, aiContent] 按 index 取值即可，语义与原有单发完全一致。
+            const combinedVectors = await this.getBatchEmbeddingsCached([userContent, aiContent]);
+            const userVector = combinedVectors ? (combinedVectors[0] ?? null) : null;
+            const aiVector = combinedVectors ? (combinedVectors[1] ?? null) : null;
 
             const queryVector = this._getWeightedAverageVector([userVector, aiVector], mainWeights);
 
@@ -2495,12 +2497,15 @@ class RAGDiaryPlugin {
 
         const sanitizedToolContent = this._stripEmoji(this._stripHtml(toolContentForVector));
 
-        // 2. 并行获取所有向量
-        const [userVector, aiVector, toolVector] = await Promise.all([
-            sanitizedUserContent ? this.getSingleEmbeddingCached(sanitizedUserContent) : null,
-            sanitizedAiContent ? this.getSingleEmbeddingCached(sanitizedAiContent) : null,
-            sanitizedToolContent ? this.getSingleEmbeddingCached(sanitizedToolContent) : null
+        // 2. 批量合并：把用户/AI/工具 意图文本收进一个批次，一次请求发完（减轻 10 RPM 压力）。
+        // getBatchEmbeddingsCached 保证返回与输入严格等长的数组，缺失文本位置为 null，
+        // 因此 [user, ai, tool] 按 index 取值即可，语义与原有单发一致。
+        const combinedVectors = await this.getBatchEmbeddingsCached([
+            sanitizedUserContent, sanitizedAiContent, sanitizedToolContent
         ]);
+        const userVector = combinedVectors ? (combinedVectors[0] ?? null) : null;
+        const aiVector = combinedVectors ? (combinedVectors[1] ?? null) : null;
+        const toolVector = combinedVectors ? (combinedVectors[2] ?? null) : null;
 
         // 3. 按动态权重合并向量
         const config = this.ragParams?.RAGDiaryPlugin || {};

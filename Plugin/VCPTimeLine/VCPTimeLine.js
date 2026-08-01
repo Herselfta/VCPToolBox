@@ -260,10 +260,11 @@ class VCPTimeLine {
         if (!this.contextBridge) return { queryVector: null, userText: '', aiText: '' };
         const userText = this.contextBridge.sanitize(this.findLatestRealMessage(messages, 'user'), 'user');
         const aiText = this.contextBridge.sanitize(this.findLatestRealMessage(messages, 'assistant'), 'assistant');
-        const [userVector, aiVector] = await Promise.all([
-            userText ? this.contextBridge.embedText(userText) : null,
-            aiText ? this.contextBridge.embedText(aiText) : null
-        ]);
+        // 🌟 批量合并：user/ai 意图文本收进一次 embedBatch（含缓存命中过滤 + 单批请求），
+        //    避免每轮 2 个单发 embedding 对 10 RPM 服务商的压力。语义不变。
+        const vecs = await this.contextBridge.embedBatch([userText, aiText]);
+        const userVector = vecs ? (vecs[0] ?? null) : null;
+        const aiVector = vecs ? (vecs[1] ?? null) : null;
         return {
             queryVector: this.contextBridge.weightedAverage([userVector, aiVector], [0.7, 0.3]),
             userText,

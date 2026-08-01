@@ -6,7 +6,62 @@ const encoding = get_encoding("cl100k_base");
 const embeddingMaxToken = parseInt(process.env.WhitelistEmbeddingModelMaxToken, 10) || 8000;
 const safeMaxTokens = Math.floor(embeddingMaxToken * 0.85);
 const MAX_BATCH_ITEMS = parseInt(process.env.EMBEDDING_MAX_BATCH_ITEMS, 10) || 32; // Embedding 单批最大条数，可通过 env 控制
-const DEFAULT_CONCURRENCY = parseInt(process.env.TAG_VECTORIZE_CONCURRENCY) || 5; // 🌟 读取并发配置
+const DEFAULT_CONCURRENCY = Math.max(1, parseInt(process.env.TAG_VECTORIZE_CONCURRENCY, 10) || 1); // 🌟 默认并发降为 1，严格排队，避免瞬间冲垮服务商（10 RPM 现金账户）
+const REQUEST_DELAY_MS = parseInt(process.env.EMBEDDING_REQUEST_DELAY_MS, 10) || 300; // 🌟 批次请求间防风暴延迟 (ms)
+const MAX_RPS = Math.max(1, parseInt(process.env.EMBEDDING_MAX_RPS, 10) || 1); // 🌟 每秒最大请求数 (RPS) 限制，默认对齐服务商 10 RPM 的谨慎值
+const EMBEDDING_MAX_RPM = Math.max(1, parseInt(process.env.EMBEDDING_MAX_RPM, 10) || 10); // 🌟 服务商全局 RPM 上限（现金账户，默认 10）
+const MIN_REQUEST_INTERVAL_MS = Math.max(200, Math.round(60000 / EMBEDDING_MAX_RPM)); // 请求最小间隔，直接对齐服务商 RPM
+
+// 🛡️ 全局速率控制与 429/403 熔断保护状态
+let globalCooldownUntil = 0;
+let lastRequestTimestamp = 0; // 上次真实发出请求的时刻，用于对齐 RPM 的最小间隔
+const requestTimestamps = [];
+
+let lastCooldownLogTime = 0;
+
+async function _waitForRateLimit() {
+    const now = Date.now();
+    // 0. 对齐服务商 RPM 的最小请求间隔（每分钟最多 EMBEDDING_MAX_RPM 次）
+    const elapsedSinceLast = now - lastRequestTimestamp;
+    if (lastRequestTimestamp > 0 && elapsedSinceLast < MIN_REQUEST_INTERVAL_MS) {
+        await new Promise(r => setTimeout(r, MIN_REQUEST_INTERVAL_MS - elapsedSinceLast));
+    }
+    lastRequestTimestamp = Date.now();
+    const currentTime = Date.now();
+
+    // 1. 检查全局 429/403 冷却
+    if (currentTime < globalCooldownUntil) {
+        const waitMs = globalCooldownUntil - currentTime;
+        if (currentTime - lastCooldownLogTime > 5000) {
+            lastCooldownLogTime = currentTime;
+            console.warn(`[Embedding] 🛡️ 全局 429 速率保护生效中，挂起后续请求 ${(waitMs / 1000).toFixed(1)} 秒...`);
+        }
+        await new Promise(r => setTimeout(r, waitMs));
+    }
+
+    // 2. 滑动窗口 RPS 限制 (每秒不超过 MAX_RPS 次请求)
+    while (true) {
+        const t = Date.now();
+        // 清理 1 秒前的记录
+        while (requestTimestamps.length > 0 && requestTimestamps[0] <= t - 1000) {
+            requestTimestamps.shift();
+        }
+        if (requestTimestamps.length < MAX_RPS) {
+            requestTimestamps.push(t);
+            break;
+        }
+        // 达到 RPS 门限，平滑等待 100ms
+        await new Promise(r => setTimeout(r, 100));
+    }
+}
+
+function _triggerGlobalCooldown(durationMs = 15000) {
+    const until = Date.now() + durationMs;
+    if (until > globalCooldownUntil) {
+        globalCooldownUntil = until;
+        console.warn(`[Embedding] 🚨 收到 429/403 限流或拒绝响应！触发全局熔断保护 ${(durationMs / 1000).toFixed(1)} 秒，强行挂起后续所有并发批次。`);
+    }
+}
 
 function _splitModelList(value) {
     return String(value || '')
@@ -48,99 +103,130 @@ function _getEmbeddingModelCandidates(config = {}) {
 /**
  * 内部函数：发送单个批次
  */
-async function _sendBatch(batchTexts, config, batchNumber) {
+async function _sendBatch(batchTexts, config = {}, batchNumber = 1) {
     const { default: fetch } = await import('node-fetch');
     const modelCandidates = _getEmbeddingModelCandidates(config);
+    const rawApiUrl = config?.apiUrl || process.env.EMBEDDING_API_URL || process.env.API_URL || '';
+    const apiUrl = String(rawApiUrl).replace(/\/+$/, '');
+    const apiKey = config?.apiKey || process.env.EMBEDDING_API_KEY || process.env.API_Key || '';
     const baseDelay = 1000;
+
+    if (!apiUrl || !apiKey) {
+        throw new Error(`Embedding API URL or API Key is unconfigured (apiUrl: "${apiUrl}")`);
+    }
+
+    // 🛡️ 记录候选模型链的最终失败原因；若全部候选均失败，在末尾抛出，避免静默返回 undefined
+    let lastError = null;
 
     for (let attempt = 1; attempt <= modelCandidates.length; attempt++) {
         const model = modelCandidates[attempt - 1];
-        try {
-            const requestUrl = `${config.apiUrl}/v1/embeddings`;
-            const requestBody = { model, input: batchTexts };
-            const requestHeaders = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${config.apiKey}` };
+        let modelRetry = 0;
+        const maxModelRetries = 2;
 
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 8000);
-
-            let response;
+        while (modelRetry <= maxModelRetries) {
             try {
-                response = await fetch(requestUrl, {
-                    method: 'POST',
-                    headers: requestHeaders,
-                    body: JSON.stringify(requestBody),
-                    signal: controller.signal
-                });
-            } finally {
-                clearTimeout(timeoutId);
-            }
+                // 🛡️ 每次网络请求前，强制通过全局速率窗口检查（控制 QPS/RPS 与 429 冷却）
+                await _waitForRateLimit();
 
-            const responseBodyText = await response.text();
+                const requestUrl = `${apiUrl}/v1/embeddings`;
+                const requestBody = { model, input: batchTexts };
+                const requestHeaders = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-            if (!response.ok) {
-                if (response.status === 429) {
-                    const waitTime = Math.min(5000 * attempt, 15000);
-                    console.warn(`[Embedding] Batch ${batchNumber} model "${model}" rate limited (429). Switching fallback in ${waitTime / 1000}s...`);
-                    await new Promise(r => setTimeout(r, waitTime));
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+                let response;
+                try {
+                    response = await fetch(requestUrl, {
+                        method: 'POST',
+                        headers: requestHeaders,
+                        body: JSON.stringify(requestBody),
+                        signal: controller.signal
+                    });
+                } finally {
+                    clearTimeout(timeoutId);
+                }
+
+                const responseBodyText = await response.text();
+
+                if (!response.ok) {
+                    if (response.status === 429 || response.status === 403) {
+                        modelRetry++;
+                        const waitTime = Math.min(10000 * modelRetry, 30000);
+                        console.warn(`[Embedding] Batch ${batchNumber} model "${model}" rate limited (${response.status}). 触发熔断保护，挂起 ${waitTime / 1000}s 并重试 (${modelRetry}/${maxModelRetries})...`);
+                        _triggerGlobalCooldown(waitTime);
+                        await new Promise(r => setTimeout(r, waitTime));
+                        if (modelRetry <= maxModelRetries) {
+                            continue; // 重试同一个模型（下一次 continue 前会经过 _waitForRateLimit，遵守 RPM）
+                        }
+                        // 重试耗尽：记录后 break while，切到下一个候选模型（外层 for）
+                        lastError = new Error(`API Error ${response.status}: ${responseBodyText.substring(0, 500)}`);
+                        break;
+                    }
+                    throw new Error(`API Error ${response.status}: ${responseBodyText.substring(0, 500)}`);
+                }
+
+                let data;
+                try {
+                    data = JSON.parse(responseBodyText);
+                } catch (parseError) {
+                    console.error(`[Embedding] JSON Parse Error for Batch ${batchNumber}:`);
+                    console.error(`Response (first 500 chars): ${responseBodyText.substring(0, 500)}`);
+                    throw new Error(`Failed to parse API response as JSON: ${parseError.message}`);
+                }
+
+                if (!data) {
+                    throw new Error(`API returned empty/null response`);
+                }
+
+                if (data.error) {
+                    const errorMsg = data.error.message || JSON.stringify(data.error);
+                    const errorCode = data.error.code || response.status;
+                    if (errorCode === 429 || errorCode === 403 || String(errorMsg).includes('rate limit') || String(errorMsg).includes('quota')) {
+                        _triggerGlobalCooldown(15000);
+                    }
+                    console.error(`[Embedding] API Error for Batch ${batchNumber}:`);
+                    console.error(`  Error Code: ${errorCode}`);
+                    console.error(`  Error Message: ${errorMsg}`);
+                    console.error(`  Hint: Check if embedding model "${model}" is available on your API server`);
+                    throw new Error(`API Error ${errorCode}: ${errorMsg}`);
+                }
+
+                if (!data.data) {
+                    console.error(`[Embedding] Missing 'data' field in response for Batch ${batchNumber}`);
+                    console.error(`Response keys: ${Object.keys(data).join(', ')}`);
+                    console.error(`Response preview: ${JSON.stringify(data).substring(0, 500)}`);
+                    throw new Error(`Invalid API response structure: missing 'data' field`);
+                }
+
+                if (!Array.isArray(data.data)) {
+                    console.error(`[Embedding] 'data' field is not an array for Batch ${batchNumber}`);
+                    console.error(`data type: ${typeof data.data}`);
+                    console.error(`data value: ${JSON.stringify(data.data).substring(0, 200)}`);
+                    throw new Error(`Invalid API response structure: 'data' is not an array`);
+                }
+
+                if (data.data.length === 0) {
+                    console.warn(`[Embedding] Warning: Batch ${batchNumber} returned empty embeddings array`);
+                }
+
+                return data.data.sort((a, b) => a.index - b.index).map(item => item.embedding);
+
+            } catch (e) {
+                console.warn(`[Embedding] Batch ${batchNumber}, Model "${model}" failed (attempt ${attempt}/${modelCandidates.length}, retry ${modelRetry}/${maxModelRetries}): ${e.message}`);
+                if (modelRetry < maxModelRetries && /429|403|fetch failed|timeout|socket/i.test(e.message)) {
+                    modelRetry++;
+                    await new Promise(r => setTimeout(r, baseDelay * modelRetry));
                     continue;
                 }
-                throw new Error(`API Error ${response.status}: ${responseBodyText.substring(0, 500)}`);
+                lastError = e;
+                if (attempt === modelCandidates.length) break; // 所有候选均失败
+                await new Promise(r => setTimeout(r, baseDelay * attempt));
+                break; // 尝试下一个候选模型
             }
-
-            let data;
-            try {
-                data = JSON.parse(responseBodyText);
-            } catch (parseError) {
-                console.error(`[Embedding] JSON Parse Error for Batch ${batchNumber}:`);
-                console.error(`Response (first 500 chars): ${responseBodyText.substring(0, 500)}`);
-                throw new Error(`Failed to parse API response as JSON: ${parseError.message}`);
-            }
-
-            // 增强的响应结构验证和详细错误信息
-            if (!data) {
-                throw new Error(`API returned empty/null response`);
-            }
-
-            // 检查是否是错误响应
-            if (data.error) {
-                const errorMsg = data.error.message || JSON.stringify(data.error);
-                const errorCode = data.error.code || response.status;
-                console.error(`[Embedding] API Error for Batch ${batchNumber}:`);
-                console.error(`  Error Code: ${errorCode}`);
-                console.error(`  Error Message: ${errorMsg}`);
-                console.error(`  Hint: Check if embedding model "${model}" is available on your API server`);
-                throw new Error(`API Error ${errorCode}: ${errorMsg}`);
-            }
-
-            if (!data.data) {
-                console.error(`[Embedding] Missing 'data' field in response for Batch ${batchNumber}`);
-                console.error(`Response keys: ${Object.keys(data).join(', ')}`);
-                console.error(`Response preview: ${JSON.stringify(data).substring(0, 500)}`);
-                throw new Error(`Invalid API response structure: missing 'data' field`);
-            }
-
-            if (!Array.isArray(data.data)) {
-                console.error(`[Embedding] 'data' field is not an array for Batch ${batchNumber}`);
-                console.error(`data type: ${typeof data.data}`);
-                console.error(`data value: ${JSON.stringify(data.data).substring(0, 200)}`);
-                throw new Error(`Invalid API response structure: 'data' is not an array`);
-            }
-
-            if (data.data.length === 0) {
-                console.warn(`[Embedding] Warning: Batch ${batchNumber} returned empty embeddings array`);
-            }
-
-            // 简单的 Log，证明并发正在跑
-            // console.log(`[Embedding] ✅ Batch ${batchNumber} completed (${batchTexts.length} items) via ${model}.`);
-
-            return data.data.sort((a, b) => a.index - b.index).map(item => item.embedding);
-
-        } catch (e) {
-            console.warn(`[Embedding] Batch ${batchNumber}, Model "${model}" failed (${attempt}/${modelCandidates.length}): ${e.message}`);
-            if (attempt === modelCandidates.length) throw e;
-            await new Promise(r => setTimeout(r, baseDelay * attempt));
         }
     }
+    if (lastError) throw lastError;
 }
 
 /**
@@ -160,6 +246,12 @@ async function getEmbeddingsBatch(texts, config) {
 
     for (let i = 0; i < texts.length; i++) {
         const text = texts[i];
+        if (!text || typeof text !== 'string' || !text.trim()) {
+            console.warn(`[Embedding] ⚠️ Text at index ${i} is empty/whitespace, skipping.`);
+            oversizeIndices.add(i);
+            continue; // Skip empty/invalid text，位置记为 oversize/null
+        }
+
         const textTokens = encoding.encode(text).length;
         if (textTokens > safeMaxTokens) {
             console.warn(`[Embedding] ⚠️ Text at index ${i} exceeds token limit (${textTokens} > ${safeMaxTokens}), skipping.`);
@@ -218,6 +310,11 @@ async function getEmbeddingsBatch(texts, config) {
                     error: e.message
                 };
             }
+
+            // 🌟 批次间平滑延时，防止防风暴瞬间喷发
+            if (REQUEST_DELAY_MS > 0) {
+                await new Promise(r => setTimeout(r, REQUEST_DELAY_MS));
+            }
         }
     };
 
@@ -272,4 +369,9 @@ function cosineSimilarity(a, b) {
     return dot / (Math.sqrt(normA) * Math.sqrt(normB) + 1e-8);
 }
 
-module.exports = { getEmbeddingsBatch, cosineSimilarity };
+module.exports = {
+    getEmbeddingsBatch,
+    cosineSimilarity,
+    waitForRateLimit: _waitForRateLimit,
+    triggerGlobalCooldown: _triggerGlobalCooldown,
+};

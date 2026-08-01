@@ -123,6 +123,9 @@ router.post('/v1/chat/completions', async (req, res) => {
 });
 
 
+// 🛡️ 向量透传统一复用 EmbeddingUtils 的全局限速闸门，避免与内部 RAG 调用各自独立累加、叠加超出服务商 RPM 预算。
+const { waitForRateLimit, triggerGlobalCooldown } = require('../EmbeddingUtils');
+
 // 处理向量化模型
 router.post('/v1/embeddings', async (req, res) => {
     const model = req.body.model;
@@ -134,6 +137,8 @@ router.post('/v1/embeddings', async (req, res) => {
     if (DEBUG_MODE) console.log(`[SpecialRouter] 正在处理向量化模型 (透传): ${model}`);
 
     try {
+        await waitForRateLimit();
+
         const customApiUrl = req.headers['x-vcp-api-url'] || req.headers['x-upstream-api-url'];
         const customApiKey = req.headers['x-vcp-api-key'] || req.headers['x-upstream-api-key'];
 
@@ -152,6 +157,11 @@ router.post('/v1/embeddings', async (req, res) => {
             agent: getFetchAgent, // 注入防御性长连接池
             body: JSON.stringify(req.body),
         });
+
+        if (apiResponse.status === 429 || apiResponse.status === 403) {
+            console.warn(`[SpecialRouter] 上游响应 ${apiResponse.status}，触发全局 15 秒冷却熔断！`);
+            triggerGlobalCooldown(15000);
+        }
 
         const responseJson = await apiResponse.json();
         // 直接将从上游API收到的完整JSON响应转发给客户端，实现真正的“透传”

@@ -412,10 +412,25 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
             return await ragPlugin.getSingleEmbeddingCached(text);
         };
 
-        const [uVec, aVec] = await Promise.all([
-            userContent ? getDynamicFoldEmbedding(userContent, 'user_context') : Promise.resolve(null),
-            aiContent ? getDynamicFoldEmbedding(aiContent, 'assistant_context') : Promise.resolve(null)
-        ]);
+        // 🌟 DynamicFold 批量获取上下文向量：user/ai 意图文本合并成一次 getBatchEmbeddingsCached 请求，
+        //    避免每个 {{VCPxxxToolBox}} 折叠都对相同 user/ai 各发单打 embedding（10 RPM 服务商）。语义不变。
+        let uVec = null;
+        let aVec = null;
+        if (typeof ragPlugin.getBatchEmbeddingsCached === 'function') {
+            const combined = await ragPlugin.getBatchEmbeddingsCached([userContent, aiContent]);
+            if (Array.isArray(combined)) {
+                uVec = combined[0] || null;
+                aVec = combined[1] || null;
+            }
+        } else {
+            // 兜底：bridge 无批量入口时退回原单发路径
+            const fallback = await Promise.all([
+                userContent ? getDynamicFoldEmbedding(userContent, 'user_context') : Promise.resolve(null),
+                aiContent ? getDynamicFoldEmbedding(aiContent, 'assistant_context') : Promise.resolve(null)
+            ]);
+            uVec = fallback[0];
+            aVec = fallback[1];
+        }
 
         const userVector = ragPlugin._getWeightedAverageVector([uVec, aVec], mainWeights);
         if (!userVector) {

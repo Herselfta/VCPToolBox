@@ -1709,6 +1709,11 @@ async function startServer() {
     console.log('[Server] node-fetch 模块预热完毕，准备处理请求。');
 
     server = app.listen(port, () => {
+        // 🌟 禁用 Node.js HTTP Server 默认的 300 秒 (300,000ms) 请求超时限制，以彻底解决长思考链/深度思考模型的流式断联问题
+        server.requestTimeout = 0;
+        server.timeout = 0;
+        server.headersTimeout = 0;
+
         console.log(`中间层服务器正在监听端口 ${port}`);
         console.log(`API 服务器地址: ${apiUrl}`);
 

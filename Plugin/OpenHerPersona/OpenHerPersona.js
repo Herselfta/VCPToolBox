@@ -1050,21 +1050,50 @@ function createDefaultEmbeddingProvider() {
 function createContextBridgeEmbeddingProvider(bridge) {
   return async (texts) => {
     if (!Array.isArray(texts)) return null;
-    return Promise.all(
-      texts.map(async (text) => {
-        const normalized = String(text || "").trim();
-        if (!normalized) return null;
-        if (typeof bridge.getEmbeddingFromCache === "function") {
-          const exact = bridge.getEmbeddingFromCache(normalized);
-          if (exact) return exact;
+    // 🌟 批量 provider：先对每个文本做 精确/fuzzy 缓存命中（不触发网络），
+    //    只有真正未命中的文本才合并成一次 bridge.embedBatch 批量请求。
+    //    修复前：Promise.all(texts.map(... → bridge.embedText))，N 个文本 = N 个单发，打穿 10 RPM 服务商。
+    const result = new Array(texts.length).fill(null);
+    const missingIndices = [];
+    const missingTexts = [];
+
+    texts.forEach((text, index) => {
+      const normalized = String(text || "").trim();
+      if (!normalized) return;
+      if (typeof bridge.getEmbeddingFromCache === "function") {
+        const exact = bridge.getEmbeddingFromCache(normalized);
+        if (exact) {
+          result[index] = exact;
+          return;
         }
-        if (typeof bridge.getFuzzyEmbeddingFromCache === "function") {
-          const fuzzy = bridge.getFuzzyEmbeddingFromCache(normalized);
-          if (fuzzy && fuzzy.vector) return fuzzy.vector;
+      }
+      if (typeof bridge.getFuzzyEmbeddingFromCache === "function") {
+        const fuzzy = bridge.getFuzzyEmbeddingFromCache(normalized);
+        if (fuzzy && fuzzy.vector) {
+          result[index] = fuzzy.vector;
+          return;
         }
-        return bridge.embedText(normalized);
-      })
-    );
+      }
+      missingIndices.push(index);
+      missingTexts.push(normalized);
+    });
+
+    if (missingTexts.length > 0) {
+      let vecs = null;
+      if (typeof bridge.embedBatch === "function") {
+        vecs = await bridge.embedBatch(missingTexts);
+      } else if (typeof bridge.embedText === "function") {
+        vecs = [];
+        for (const mt of missingTexts) vecs.push(await bridge.embedText(mt));
+      }
+      if (Array.isArray(vecs)) {
+        vecs.forEach((vec, j) => {
+          if (Array.isArray(vec)) result[missingIndices[j]] = vec;
+        });
+      }
+    }
+
+    return result;
   };
 }
 
@@ -2023,6 +2052,10 @@ async function drainAgentQueue(agentKey) {
   if (!queue || queue.running) return;
   queue.running = true;
   try {
+    // 🌟 批量预取：先把队列里所有待观察消息的文本一次批量向量化并回填消息缓存，
+    //    使后续 observeJob → embedText 走缓存命中、避免“每条消息一次单发 embedding”打穿服务商 RPM。
+    await prefetchQueueEmbeddings(queue);
+
     while (queue.jobs.length > 0) {
       const job = queue.jobs.shift();
       try {
@@ -2034,6 +2067,57 @@ async function drainAgentQueue(agentKey) {
     }
   } finally {
     queue.running = false;
+  }
+}
+
+/**
+ * 🌟 批量预取观察队列的 embedding：对队列中所有需向量化且未命中缓存的文本，
+ *    合并成一次 embeddingProvider 批量请求，结果按同样 key 回填 messageVectorCache。
+ *    保留 embedText 的完整缓存/fuzzy 复用语义，只是把“必须走 API 的部分”压缩成一次批量请求。
+ */
+async function prefetchQueueEmbeddings(queue) {
+  const jobs = queue.jobs;
+  if (!jobs || jobs.length === 0) return;
+
+  const missing = []; // { key, normalized, role, index } 待批量向量化的项
+  const seen = new Set();
+
+  jobs.forEach((job) => {
+    const text = String(job?.text || "").trim();
+    if (!text) return;
+    const role = job.role || "user";
+    const normalized = sanitizeForEmbedding(text, role).slice(0, 4000);
+    if (!normalized) return;
+    const key = hashText(`${role}:${normalized}`);
+    if (messageVectorCache.has(key)) return;
+    if (seen.has(key)) return;
+    seen.add(key);
+    missing.push({ key, normalized, role });
+  });
+
+  if (missing.length === 0) return;
+
+  const texts = missing.map((item) => item.normalized);
+  const embedded = await withTimeout(
+    embeddingProvider(texts),
+    activeConfig.OpenHerPersonaEmbeddingTimeoutMs * 2
+  );
+
+  if (!Array.isArray(embedded) || embedded.length !== texts.length) {
+    debugLog("prefetch embedding shape mismatch", { got: Array.isArray(embedded) ? embedded.length : typeof embedded, want: texts.length });
+    return;
+  }
+
+  let hitCount = 0;
+  missing.forEach((item, i) => {
+    const vector = embedded[i];
+    if (Array.isArray(vector)) {
+      messageVectorCache.set(item.key, vector);
+      hitCount++;
+    }
+  });
+  if (hitCount > 0) {
+    debugLog(`prefetched ${hitCount}/${texts.length} message vectors in one batch`);
   }
 }
 
