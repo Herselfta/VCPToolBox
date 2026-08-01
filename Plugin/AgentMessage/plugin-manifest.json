@@ -18,7 +18,8 @@
   "webSocketPush": {
     "enabled": true,
     "usePluginResultAsMessage": true,
-    "targetClientType": "UserNotification"
+    "messageType": "agent_active_message",
+    "targetClientType": "VCPLog"
   },
   "capabilities": {
     "invocationCommands": [
