@@ -90,9 +90,10 @@ out
 # Nuxt.js build / generate output
 .nuxt
 dist
-# 但保留 AdminPanel-Vue 构建产物，让用户开箱即用
-!AdminPanel-Vue/dist/
-!AdminPanel-Vue/dist/**
+# dist 已改为不入库：构建产物由 Dockerfile / 本地构建生成，避免合并时哈希名冲突
+# 若需重新入库，删除下方两行的注释标记即可（同时需把 dist 从 git 索引重新 add）
+# !AdminPanel-Vue/dist/
+# !AdminPanel-Vue/dist/**
 
 # Gatsby files
 .cache/
