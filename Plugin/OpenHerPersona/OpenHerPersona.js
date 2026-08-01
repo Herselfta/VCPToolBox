@@ -789,6 +789,9 @@ function ensureOpenHerAxisStateColumns(db) {
   if (!names.has("baseline_json")) {
     db.exec("ALTER TABLE openher_axis_state ADD COLUMN baseline_json TEXT NOT NULL DEFAULT '{}'");
   }
+  if (!names.has("mood_trajectory_json")) {
+    db.exec("ALTER TABLE openher_axis_state ADD COLUMN mood_trajectory_json TEXT NOT NULL DEFAULT '[]'");
+  }
 }
 
 function dropLegacyStateIfNeeded() {
@@ -902,6 +905,7 @@ function createDefaultState(agentKey, agentLabel) {
     drive,
     coupling: {},
     baseline: createInitialBaseline(axisMap),
+    moodTrajectory: [],
     observationCount: 0,
     lastObservedAt: null,
     lastInputHash: null,
@@ -946,6 +950,7 @@ function loadAgentState(agentKey, agentLabel = null) {
     drive: pickAxisMap(mergedAxes, "drive"),
     coupling: parseJsonSafe(row.coupling_json, {}),
     baseline: normalizeBaseline(parseJsonSafe(row.baseline_json, {}), mergedAxes, Number(row.observation_count) || 0),
+    moodTrajectory: Array.isArray(parseJsonSafe(row.mood_trajectory_json, [])) ? parseJsonSafe(row.mood_trajectory_json, []) : [],
     observationCount: Number(row.observation_count) || 0,
     lastObservedAt: row.last_observed_at || null,
     lastInputHash: row.last_input_hash || null,
@@ -968,10 +973,10 @@ function saveAgentState(state) {
   const stmt = db.prepare(
     `INSERT INTO openher_axis_state (
        agent_key, agent_label, psy_gender, gender_json, cognitive_json, affective_json, drive_json,
-       coupling_json, baseline_json, observation_count, last_observed_at, last_input_hash, last_observation_json,
+       coupling_json, baseline_json, mood_trajectory_json, observation_count, last_observed_at, last_input_hash, last_observation_json,
        updated_at, created_at
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(agent_key) DO UPDATE SET
        agent_label = excluded.agent_label,
        psy_gender = excluded.psy_gender,
@@ -981,6 +986,7 @@ function saveAgentState(state) {
        drive_json = excluded.drive_json,
        coupling_json = excluded.coupling_json,
        baseline_json = excluded.baseline_json,
+       mood_trajectory_json = excluded.mood_trajectory_json,
        observation_count = excluded.observation_count,
        last_observed_at = excluded.last_observed_at,
        last_input_hash = excluded.last_input_hash,
@@ -997,6 +1003,7 @@ function saveAgentState(state) {
     JSON.stringify(state.drive || {}),
     JSON.stringify(state.coupling || {}),
     JSON.stringify(state.baseline || {}),
+    JSON.stringify(Array.isArray(state.moodTrajectory) ? state.moodTrajectory : []),
     Number(state.observationCount) || 0,
     state.lastObservedAt || null,
     state.lastInputHash || null,
@@ -1625,7 +1632,57 @@ function applyObservationToState(state, scores, inputHash) {
     coupled,
     mood: computeMoodFromState(state),
   };
+  pushMoodTrajectory(state, state.lastObservation.mood);
   return state;
+}
+
+/**
+ * 往 state.moodTrajectory 追加一帧轻量 mood 快照，环形 cap=8（FIFO 丢弃最旧）。
+ * 复用 AgentHeartbeat 的 [prev, item].slice(-N) 截断范式（仓库无通用环形缓冲）。
+ * 每项只存 label/PNA/archetype/timestamp/inputHash，不存完整 mood 对象，避免膨胀。
+ */
+const MOOD_TRAJECTORY_CAP = 8;
+function pushMoodTrajectory(state, mood) {
+  if (!mood) return;
+  const entry = {
+    at: state.lastObservedAt || nowIso(),
+    inputHash: state.lastInputHash || null,
+    label: mood.label || null,
+    positive: Number(clamp01(mood.positive).toFixed(4)),
+    negative: Number(clamp01(mood.negative).toFixed(4)),
+    arousal: Number(clamp01(mood.arousal).toFixed(4)),
+    archetype: mood.archetypes && mood.archetypes.primary ? mood.archetypes.primary.label : null,
+  };
+  const next = [...(Array.isArray(state.moodTrajectory) ? state.moodTrajectory : []), entry];
+  if (next.length > MOOD_TRAJECTORY_CAP) next.splice(0, next.length - MOOD_TRAJECTORY_CAP);
+  state.moodTrajectory = next;
+}
+
+/**
+ * 轨迹摘要（纯函数，便于单测）：给消费者提供"趋势/停留时长"而非瞬时值。
+ * - currentLabel: 最近一帧的 label（与 state.mood.label 一致，便于交叉校验）
+ * - residenceTurns: 从末尾往前数连续相同 label 的帧数（含当前）
+ * - trend: 最近两帧 label 的方向（如 "bright→dark"），不足两帧为 null
+ * - momentum: arousal 的差分（末帧 - 次末帧），正=升、负=降、不足两帧为 0
+ */
+function summarizeMoodTrajectory(state) {
+  const traj = Array.isArray(state && state.moodTrajectory) ? state.moodTrajectory : [];
+  if (!traj.length) return { currentLabel: null, residenceTurns: 0, trend: null, momentum: 0 };
+  const last = traj[traj.length - 1];
+  let residenceTurns = 1;
+  for (let i = traj.length - 2; i >= 0; i -= 1) {
+    if ((traj[i].label || null) === (last.label || null)) residenceTurns += 1;
+    else break;
+  }
+  const prev = traj.length >= 2 ? traj[traj.length - 2] : null;
+  const trend = prev ? `${prev.label || '?'}→${last.label || '?'}` : null;
+  const momentum = prev ? Number((Number(last.arousal) - Number(prev.arousal)).toFixed(4)) : 0;
+  return {
+    currentLabel: last.label || null,
+    residenceTurns,
+    trend,
+    momentum,
+  };
 }
 
 function computeMoodFromState(state) {
@@ -2294,6 +2351,8 @@ function getAxisStatusForAgent(agentKey, agentLabel) {
     drive: state.drive,
     baseline: state.baseline,
     mood: computeMoodFromState(state),
+    moodTrajectory: Array.isArray(state.moodTrajectory) ? state.moodTrajectory : [],
+    moodTrajectorySummary: summarizeMoodTrajectory(state),
     observationCount: state.observationCount,
     lastObservedAt: state.lastObservedAt,
     lastInputHash: state.lastInputHash,
@@ -2482,4 +2541,5 @@ module.exports = {
   processMessages,
   processToolCall,
   shutdown,
+  _test: { summarizeMoodTrajectory, pushMoodTrajectory, ensureOpenHerAxisStateColumns, MOOD_TRAJECTORY_CAP },
 };

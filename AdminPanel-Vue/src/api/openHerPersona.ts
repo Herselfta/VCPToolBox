@@ -124,6 +124,23 @@ export interface OpenHerPersonaMood {
   expression?: OpenHerPersonaExpression;
 }
 
+export interface OpenHerPersonaMoodTrajectoryPoint {
+  at?: string | null;
+  inputHash?: string | null;
+  label?: string | null;
+  positive?: number;
+  negative?: number;
+  arousal?: number;
+  archetype?: string | null;
+}
+
+export interface OpenHerPersonaMoodTrajectorySummary {
+  currentLabel?: string | null;
+  residenceTurns?: number;
+  trend?: string | null;
+  momentum?: number;
+}
+
 export interface OpenHerPersonaTopAxis {
   axis: string;
   label: string;
@@ -189,6 +206,8 @@ export interface OpenHerPersonaState {
     [key: string]: unknown;
   };
   mood: OpenHerPersonaMood;
+  moodTrajectory?: OpenHerPersonaMoodTrajectoryPoint[];
+  moodTrajectorySummary?: OpenHerPersonaMoodTrajectorySummary;
   observationCount: number;
   lastObservedAt?: string | null;
   lastInputHash?: string | null;

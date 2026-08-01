@@ -321,6 +321,27 @@
           <p v-else class="description">暂无观测快照。</p>
         </section>
 
+        <section v-if="state.moodTrajectory && state.moodTrajectory.length" class="card delta-panel">
+          <div class="panel-title">
+            <span class="material-symbols-outlined">timeline</span>
+            心境轨迹
+            <small v-if="state.moodTrajectorySummary" class="trajectory-summary">
+              停留 {{ state.moodTrajectorySummary.residenceTurns ?? 0 }} 轮
+              <span v-if="state.moodTrajectorySummary.trend"> · {{ state.moodTrajectorySummary.trend }}</span>
+              <span v-if="Number.isFinite(Number(state.moodTrajectorySummary.momentum)) && Number(state.moodTrajectorySummary.momentum) !== 0">
+                · 唤醒 {{ Number(state.moodTrajectorySummary.momentum) > 0 ? '↑' : '↓' }}{{ Math.abs(Number(state.moodTrajectorySummary.momentum)).toFixed(2) }}
+              </span>
+            </small>
+          </div>
+          <ul class="trajectory-list">
+            <li v-for="(point, idx) in [...state.moodTrajectory].reverse()" :key="(point.at || '') + idx">
+              <span class="trajectory-time">{{ formatDate(point.at) }}</span>
+              <strong class="trajectory-label">{{ point.label || (point.archetype || '—') }}</strong>
+              <span class="trajectory-pna">正 {{ formatPercent(Number(point.positive) || 0) }} · 负 {{ formatPercent(Number(point.negative) || 0) }} · 唤 {{ formatPercent(Number(point.arousal) || 0) }}</span>
+            </li>
+          </ul>
+        </section>
+
         <UiCard class="action-row" size="sm" variant="flat">
           <UiButton variant="outline" :disabled="isActionRunning" @click="tickSelected">
             <template #leading><span class="material-symbols-outlined">update</span></template>
@@ -1556,6 +1577,45 @@ onMounted(() => {
 
 .delta-reason strong {
   overflow-wrap: anywhere;
+}
+
+.trajectory-summary {
+  margin-left: auto;
+  font-size: var(--font-size-caption);
+  color: var(--secondary-text);
+  font-weight: normal;
+}
+
+.trajectory-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.trajectory-list li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.trajectory-time {
+  color: var(--secondary-text);
+  font-size: var(--font-size-caption);
+  min-width: 132px;
+}
+
+.trajectory-label {
+  overflow-wrap: anywhere;
+}
+
+.trajectory-pna {
+  color: var(--secondary-text);
+  font-size: var(--font-size-caption);
+  margin-left: auto;
 }
 
 .action-row {
