@@ -20,6 +20,12 @@ let injectedConfig = {};
 const bool = v => String(v).toLowerCase() === 'true';
 const clamp = (v, min, max, fallback) => Math.min(max, Math.max(min, Number.isFinite(Number(v)) ? Number(v) : fallback));
 const trim = (v, n) => String(v || '').replace(/```[\s\S]*?```/g, '').trim().slice(0, n);
+/** 心跳静默判定：模型只要以 HEARTBEAT_OK 收尾（可带 shell 包裹符号/前后引导词），即视为无事静默。 */
+const isOkNoop = text => {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  return /(?:^|[\s.，。:：]|\)|\])\s*[`*_#-]*\s*HEARTBEAT_OK\s*[`*_#-]*\s*\)?$/i.test(t.slice(-24)) || /^HEARTBEAT_OK$/i.test(t);
+};
 const hash = v => crypto.createHash('sha256').update(v).digest('hex');
 const atomicWrite = async (file, value) => { const tmp = `${file}.tmp-${process.pid}-${Date.now()}`; await fsp.writeFile(tmp, JSON.stringify(value, null, 2)); await fsp.rename(tmp, file); };
 const validTime = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
@@ -80,6 +86,36 @@ function normalizeAgent(raw = {}, name = '') {
 function knownAssistantNames() {
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
   return new Set((assistant?.listAgents?.() || []).map(a => a.name).filter(isValidAgentName));
+}
+
+/**
+ * 心态桥（A）：从 OpenHerPersona 只读 snapshot，拼出一段简短中文心理状态摘要，钉在巡检 prompt 头部。
+ * 任何异常（插件未注册 / 未启用 / DB 缺失 / 未授权）一律降级为空串，绝不阻断心跳。
+ * 注意：只读本地 SQLite 状态，不触任何 LLM / embedding，遵循 OpenHerPersona v0.6 纯观测边界。
+ */
+function moodBriefForAgent(name) {
+  try {
+    const openher = deps.pluginManager?.getServiceModule('OpenHerPersona');
+    if (!openher?.processToolCall) return '';
+    const res = openher.processToolCall({ command: 'snapshot', agent: name });
+    if (!res || res.status !== 'success' || !res.state || !res.state.mood) return '';
+    const mood = res.state.mood;
+    const enabled = res.enabled !== false;
+    if (!enabled || !mood.observationCount) return '';
+    const shortLabel = mood.expression?.shortLabel || mood.label || '';
+    const sentence = mood.expression?.sentence || '';
+    const drive = mood.expression?.drive;
+    const driveLabel = drive?.label || '';
+    const primaryDrive = drive?.primaryDrive;
+    let drivePart = '';
+    if (primaryDrive) drivePart = `驱动主轴${primaryDrive.label || ''} ${primaryDrive.subAxis?.subAxis ? '（' + primaryDrive.subAxis.subAxis + '）' : ''}值${primaryDrive.value ?? 0}`;
+    if (drive?.counterDrive) drivePart += `，对冲轴${drive.counterDrive.label || ''}压${drive.counterPressure?.pressure ?? 0}`;
+    const pna = `正性${mood.positive ?? 0} 负性${mood.negative ?? 0} 唤醒${mood.arousal ?? 0}`;
+    const parts = [shortLabel && `当前心理相位：${shortLabel}`, sentence, drivePart, pna].filter(Boolean);
+    return parts.length ? parts.join('；') + '。' : '';
+  } catch (_) {
+    return '';
+  }
 }
 function listAvailableAgents() {
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
@@ -159,12 +195,14 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
     let checklist = ''; try { checklist = await fsp.readFile(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     if (isChecklistEmpty(checklist)) { state.lastStatus = 'skipped_empty'; state.lastSummary = ''; }
     else {
-      const prompt = `你正在执行一次系统心跳巡检。\n读取指定的心跳清单，并严格按清单检查。只能使用本次提供的工具。不要重复已经在历史摘要中确认过的事项。如果没有需要用户知道或处理的事情，只回复 HEARTBEAT_OK。如果有事项，只输出一条简洁、可执行的提醒，不要解释心跳机制。不要调用 AgentAssistant、AgentHeartbeat 或 AgentMessage。\n\n心跳清单：\n${checklist}\n\n最近摘要：${state.lastSummary || '[无]'}\n当前时间：${new Date().toISOString()}\n运行 ID：${runId}\n允许工具：${agent.allowedTools.join(', ') || '[无]'}`;
+      const moodBrief = moodBriefForAgent(name);
+      const moodBlock = moodBrief ? `\n当前心理状态：${moodBrief}\n` : '';
+      const prompt = `你正在执行一次系统心跳巡检。\n读取指定的心跳清单，并严格按清单检查。只能使用本次提供的工具。不要重复已经在历史摘要中确认过的事项。如果没有需要用户知道或处理的事情，只回复 HEARTBEAT_OK。如果有事项，只输出一条简洁、可执行的提醒，不要解释心跳机制。不要调用 AgentAssistant、AgentHeartbeat 或 AgentMessage。${moodBlock}\n心跳清单：\n${checklist}\n\n最近摘要：${state.lastSummary || '[无]'}\n当前时间：${new Date().toISOString()}\n运行 ID：${runId}\n允许工具：${agent.allowedTools.join(', ') || '[无]'}`;
       const result = await Promise.race([assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent.allowedTools.join(',') }), new Promise((_, reject) => setTimeout(() => reject(new Error('heartbeat timeout')), cfg.maxRun * 1000))]);
-      const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary); state.lastSummary = text; const normalized = text.replace(/^\s*[`*_#-]*\s*HEARTBEAT_OK\s*[`*_#-]*\s*$/i, '').trim();
-      if (!normalized || /^HEARTBEAT_OK$/i.test(text.trim())) state.lastStatus = 'ok_noop';
-      else if (state.lastNotificationHash === hash(normalized)) state.lastStatus = 'deduped';
-      else { const message = trim(normalized, cfg.maxNotification); try { await deps.pluginManager.processToolCall('AgentMessage', { Maid: name, message }); } catch (error) { state.pendingDelivery = { message, hash: hash(normalized), failedAt: new Date().toISOString() }; error.deliveryFailure = true; throw error; } state.lastNotificationHash = hash(normalized); state.lastNotificationAt = new Date().toISOString(); state.pendingDelivery = null; state.lastStatus = 'notified'; }
+      const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary); state.lastSummary = text;
+      if (isOkNoop(text)) state.lastStatus = 'ok_noop';
+      else if (state.lastNotificationHash === hash(text)) state.lastStatus = 'deduped';
+      else { const message = trim(text, cfg.maxNotification); try { await deps.pluginManager.processToolCall('AgentMessage', { Maid: name, message }); } catch (error) { state.pendingDelivery = { message, hash: hash(text), failedAt: new Date().toISOString() }; error.deliveryFailure = true; throw error; } state.lastNotificationHash = hash(text); state.lastNotificationAt = new Date().toISOString(); state.pendingDelivery = null; state.lastStatus = 'notified'; }
       state.consecutiveFailures = 0; state.lastError = null;
     }
     }
@@ -203,5 +241,5 @@ module.exports = {
   listRuns: (n, limit = 100) => (stateFor(n).runs || []).slice(0, limit),
   reloadConfig, getConfig, writeConfig,
   listAvailableAgents, ensureAgent, isValidAgentName,
-  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName }
+  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, setDepsForTest: d => { deps = d || {}; } }
 };

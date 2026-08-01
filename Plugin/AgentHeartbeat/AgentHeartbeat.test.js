@@ -41,3 +41,74 @@ test('normalizeAgent binds heartbeatFile to agent name and clamps maxNotificatio
   assert.equal(a.maxNotificationsPerRun, 10);
   assert.deepEqual(a.allowedTools, ['DailyNoteQuery']);
 });
+
+test('HEARTBEAT_OK noise suppression tolerates trailing narrative', () => {
+  assert.equal(_test.isOkNoop('HEARTBEAT_OK'), true);
+  assert.equal(_test.isOkNoop('```HEARTBEAT_OK```'), true);
+  assert.equal(_test.isOkNoop('DailyNoteSearcher 调用成功；DailyNoteSearcher 调用成功。\nHEARTBEAT_OK'), true);
+  assert.equal(_test.isOkNoop('检查完成，一切正常。HEARTBEAT_OK'), true);
+  assert.equal(_test.isOkNoop('HEARTBEAT_OK 之后还有内容'), false);
+  assert.equal(_test.isOkNoop('有个逾期任务需要处理'), false);
+  assert.equal(_test.isOkNoop('DailyNoteSearcher 服务未启动，无法完成心跳检查。'), false);
+});
+
+test('HEARTBEAT_OK at end is silenced even with preceding narration', () => {
+  const detailed = '好的，主人。我将立即执行心跳清单检查。\n首先搜索逾期任务。\nDailyNoteSearcher 调用成功；DailyNoteSearcher 调用成功。\nHEARTBEAT_OK';
+  assert.equal(_test.isOkNoop(detailed), true);
+});
+
+function mockOpenHer(overrides = {}) {
+  return {
+    processToolCall: () => ({
+      status: 'success',
+      enabled: true,
+      state: {
+        mood: {
+          observationCount: 5,
+          positive: 0.62, negative: 0.18, arousal: 0.7,
+          label: '明亮跃动',
+          expression: {
+            shortLabel: '明亮跃动 / 热情点燃',
+            sentence: '当前情绪底色为明亮跃动，驱动层表现为热情上扬。',
+            drive: {
+              label: '热情上扬',
+              primaryDrive: { label: '热情', value: 0.62, subAxis: { subAxis: 'devotion' } },
+              counterDrive: { label: '冷漠', value: 0.15 },
+              counterPressure: { pressure: 0.08 },
+            },
+          },
+        },
+      },
+      ...overrides,
+    }),
+  };
+}
+
+test('moodBriefForAgent degrades to empty when OpenHerPersona missing', () => {
+  _test.setDepsForTest({});
+  assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
+});
+
+test('moodBriefForAgent degrades to empty when disabled or never observed', () => {
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHer({ enabled: false }) } });
+  assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
+  const zero = { processToolCall: () => ({ status: 'success', enabled: true, state: { mood: { observationCount: 0 } } }) };
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => zero } });
+  assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
+});
+
+test('moodBriefForAgent produces a Chinese mood brief paragraph', () => {
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHer() } });
+  const brief = _test.moodBriefForAgent('I.R.I.S.');
+  assert.ok(brief.includes('当前心理相位：明亮跃动 / 热情点燃'), brief);
+  assert.ok(brief.includes('驱动主轴'), brief);
+  assert.ok(brief.includes('正性0.62'), brief);
+  _test.setDepsForTest({});
+});
+
+test('moodBriefForAgent never throws on a throwing OpenHerPersona', () => {
+  const throwing = { processToolCall: () => { throw new Error('db locked'); } };
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => throwing } });
+  assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
+  _test.setDepsForTest({});
+});
