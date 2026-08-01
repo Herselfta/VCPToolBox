@@ -112,3 +112,53 @@ test('moodBriefForAgent never throws on a throwing OpenHerPersona', () => {
   assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
   _test.setDepsForTest({});
 });
+
+// 造一个 OpenHerPersona mock，mood 字段可定制，便于 B 门控各分支复用。
+function mockOpenHerWithMood(mood) {
+  return { processToolCall: () => ({ status: 'success', enabled: true, state: { mood: { observationCount: 5, ...mood } } }) };
+}
+
+test('moodGatedInterval returns base when snapshot unavailable', () => {
+  _test.setDepsForTest({});
+  assert.equal(_test.moodGatedInterval('I.R.I.S.', 30), 30);
+  _test.setDepsForTest({});
+});
+
+test('moodGatedInterval shrinks interval for high-drive + high-arousal', () => {
+  const mood = { arousal: 0.72, label: '慵懒沉陷', expression: { drive: { primaryDrive: { value: 0.66 } } } };
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
+  // 30 * 0.6 = 18
+  assert.equal(_test.moodGatedInterval('I.R.I.S.', 30), 18);
+  _test.setDepsForTest({});
+});
+
+test('moodGatedInterval shrinks further for 探求炽热 label', () => {
+  const mood = { arousal: 0.4, label: '探求炽热', expression: { drive: { primaryDrive: { value: 0.3 } } } };
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
+  // 30 * 0.5 = 15
+  assert.equal(_test.moodGatedInterval('I.R.I.S.', 30), 15);
+  _test.setDepsForTest({});
+});
+
+test('moodGatedInterval expands interval for 封冻结壳 label', () => {
+  const mood = { arousal: 0.1, label: '封冻结壳', expression: { drive: { primaryDrive: { value: 0.05 } } } };
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
+  // 30 * 1.5 = 45
+  assert.equal(_test.moodGatedInterval('I.R.I.S.', 30), 45);
+  _test.setDepsForTest({});
+});
+
+test('moodGatedInterval keeps baseline for neutral mood', () => {
+  const mood = { arousal: 0.4, label: '平静观测', expression: { drive: { primaryDrive: { value: 0.4 } } } };
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
+  assert.equal(_test.moodGatedInterval('I.R.I.S.', 30), 30);
+  _test.setDepsForTest({});
+});
+
+test('moodGatedInterval clamps to 5min floor', () => {
+  const mood = { arousal: 0.9, label: '探求炽热', expression: { drive: { primaryDrive: { value: 0.9 } } } };
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
+  // 8 * 0.5 = 4 → clamped to 5
+  assert.equal(_test.moodGatedInterval('I.R.I.S.', 8), 5);
+  _test.setDepsForTest({});
+});

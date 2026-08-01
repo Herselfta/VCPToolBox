@@ -89,33 +89,68 @@ function knownAssistantNames() {
 }
 
 /**
- * 心态桥（A）：从 OpenHerPersona 只读 snapshot，拼出一段简短中文心理状态摘要，钉在巡检 prompt 头部。
- * 任何异常（插件未注册 / 未启用 / DB 缺失 / 未授权）一律降级为空串，绝不阻断心跳。
- * 注意：只读本地 SQLite 状态，不触任何 LLM / embedding，遵循 OpenHerPersona v0.6 纯观测边界。
+ * 只读 OpenHerPersona snapshot 的共享取数器（A 摘要 / B 门控共用）。
+ * 任何异常（插件未注册 / 未启用 / DB 缺失 / 未授权 / 抛错）一律返回 null，绝不阻断心跳。
+ * 边界：只读本地 SQLite，不触 LLM / embedding，遵循 OpenHerPersona v0.6 纯观测。
  */
-function moodBriefForAgent(name) {
+function openHerSnapshot(name) {
   try {
     const openher = deps.pluginManager?.getServiceModule('OpenHerPersona');
-    if (!openher?.processToolCall) return '';
+    if (!openher?.processToolCall) return null;
     const res = openher.processToolCall({ command: 'snapshot', agent: name });
-    if (!res || res.status !== 'success' || !res.state || !res.state.mood) return '';
-    const mood = res.state.mood;
-    const enabled = res.enabled !== false;
-    if (!enabled || !mood.observationCount) return '';
-    const shortLabel = mood.expression?.shortLabel || mood.label || '';
-    const sentence = mood.expression?.sentence || '';
-    const drive = mood.expression?.drive;
-    const driveLabel = drive?.label || '';
-    const primaryDrive = drive?.primaryDrive;
-    let drivePart = '';
-    if (primaryDrive) drivePart = `驱动主轴${primaryDrive.label || ''} ${primaryDrive.subAxis?.subAxis ? '（' + primaryDrive.subAxis.subAxis + '）' : ''}值${primaryDrive.value ?? 0}`;
-    if (drive?.counterDrive) drivePart += `，对冲轴${drive.counterDrive.label || ''}压${drive.counterPressure?.pressure ?? 0}`;
-    const pna = `正性${mood.positive ?? 0} 负性${mood.negative ?? 0} 唤醒${mood.arousal ?? 0}`;
-    const parts = [shortLabel && `当前心理相位：${shortLabel}`, sentence, drivePart, pna].filter(Boolean);
-    return parts.length ? parts.join('；') + '。' : '';
+    if (!res || res.status !== 'success' || !res.state || !res.state.mood) return null;
+    if (res.enabled === false || !res.state.mood.observationCount) return null;
+    return res.state.mood;
   } catch (_) {
-    return '';
+    return null;
   }
+}
+
+/**
+ * 心态桥（A）：拼出一段简短中文心理状态摘要，钉在巡检 prompt 头部。
+ */
+function moodBriefForAgent(name) {
+  const mood = openHerSnapshot(name);
+  if (!mood) return '';
+  const shortLabel = mood.expression?.shortLabel || mood.label || '';
+  const sentence = mood.expression?.sentence || '';
+  const drive = mood.expression?.drive;
+  const primaryDrive = drive?.primaryDrive;
+  let drivePart = '';
+  if (primaryDrive) drivePart = `驱动主轴${primaryDrive.label || ''} ${primaryDrive.subAxis?.subAxis ? '（' + primaryDrive.subAxis.subAxis + '）' : ''}值${primaryDrive.value ?? 0}`;
+  if (drive?.counterDrive) drivePart += `，对冲轴${drive.counterDrive.label || ''}压${drive.counterPressure?.pressure ?? 0}`;
+  const pna = `正性${mood.positive ?? 0} 负性${mood.negative ?? 0} 唤醒${mood.arousal ?? 0}`;
+  const parts = [shortLabel && `当前心理相位：${shortLabel}`, sentence, drivePart, pna].filter(Boolean);
+  return parts.length ? parts.join('；') + '。' : '';
+}
+
+/**
+ * 心跳软门控（B）：依据心态 snapshot 对正常轮询间隔做缩放，让"主动性强度"随心态变化。
+ * 规则（默认阈值，先固定跑稳；C 阶段再统一外置为 config）：
+ *   - 高驱动（arousal≥0.62 且 drive.primaryDrive.value≥0.6）→ ×0.6（更勤地巡检/ nearer 主动）
+ *   - 探求炽热/明亮跃动（label 命中）→ ×0.5
+ *   - 封冻结壳/黯淡下沉（label 命中）→ ×1.5（少打扰，给空间）
+ *   - 其它 → ×1.0（基线）
+ * 失败/重试路径不走这里（保留原有指数退避）。snapshot 不可用时返回 base，等同无门控。
+ * 结果被 clamp 到该 agent 的 [intervalMinutes 下限, 1440]。
+ */
+const MOOD_GATE = {
+  highDriveArousal: 0.62, highDriveValue: 0.6,
+  shrinkLabels: ['探求炽热', '明亮跃动'],
+  expandLabels: ['封冻结壳', '黯淡下沉', '冰封初释'],
+  highDriveScale: 0.6, shrinkScale: 0.5, expandScale: 1.5,
+};
+function moodGatedInterval(name, baseMinutes) {
+  const mood = openHerSnapshot(name);
+  const base = clamp(baseMinutes, 5, 1440, baseMinutes);
+  if (!mood) return base;
+  const label = mood.label || '';
+  const driveValue = mood.expression?.drive?.primaryDrive?.value ?? 0;
+  let scale = 1.0;
+  if (mood.arousal >= MOOD_GATE.highDriveArousal && driveValue >= MOOD_GATE.highDriveValue) scale = MOOD_GATE.highDriveScale;
+  if (MOOD_GATE.shrinkLabels.some(s => label.includes(s))) scale = Math.min(scale, MOOD_GATE.shrinkScale);
+  if (MOOD_GATE.expandLabels.some(s => label.includes(s))) scale = Math.max(scale, MOOD_GATE.expandScale);
+  return clamp(base * scale, 5, 1440, base);
 }
 function listAvailableAgents() {
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
@@ -207,7 +242,7 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
     }
     }
   } catch (e) { state.lastStatus = e.code === 'ELOCKED' ? 'skipped_busy' : (e.deliveryFailure ? 'delivery_failed' : 'failed'); state.lastError = String(e.message || e).slice(0, 500); state.consecutiveFailures++; if (state.consecutiveFailures >= cfg.maxFailures) { if (cfg.agents[name]) cfg.agents[name].enabled = false; } }
-  finally { const finished = Date.now(); state.runs = [{ runId, startedAt: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), status: state.lastStatus, reason, durationMs: finished - started, summary: state.lastSummary, notificationSent: state.lastStatus === 'notified', error: state.lastError }, ...(state.runs || [])].slice(0, cfg.history); const failed = state.lastStatus === 'failed' || state.lastStatus === 'delivery_failed'; const delay = failed ? cfg.retry * Math.pow(2, Math.max(0, state.consecutiveFailures - 1)) : (cfg.agents[name]?.intervalMinutes || cfg.interval); state.nextDueAt = new Date(Date.now() + delay * 60000).toISOString(); await saveState(name); running.delete(name); if (release) await release().catch(() => {}); if (cfg.agents[name]?.enabled) schedule(name, new Date(state.nextDueAt).getTime() - Date.now()); }
+  finally { const finished = Date.now(); state.runs = [{ runId, startedAt: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), status: state.lastStatus, reason, durationMs: finished - started, summary: state.lastSummary, notificationSent: state.lastStatus === 'notified', error: state.lastError }, ...(state.runs || [])].slice(0, cfg.history); const failed = state.lastStatus === 'failed' || state.lastStatus === 'delivery_failed'; const baseMinutes = cfg.agents[name]?.intervalMinutes || cfg.interval; const delay = failed ? cfg.retry * Math.pow(2, Math.max(0, state.consecutiveFailures - 1)) : moodGatedInterval(name, baseMinutes); state.nextDueAt = new Date(Date.now() + delay * 60000).toISOString(); await saveState(name); running.delete(name); if (release) await release().catch(() => {}); if (cfg.agents[name]?.enabled) schedule(name, new Date(state.nextDueAt).getTime() - Date.now()); }
   return { runId, status: state.lastStatus };
 }
 async function reloadConfig() { for (const t of timers.values()) clearTimeout(t); timers.clear(); readPluginConfig(); for (const name of Object.keys(cfg.agents)) { await loadState(name); const s = stateFor(name); const due = s.nextDueAt ? new Date(s.nextDueAt).getTime() : 0; schedule(name, due ? Math.max(0, due - Date.now()) : cfg.agents[name].intervalMinutes * 60000); } return getStatus(); }
@@ -241,5 +276,5 @@ module.exports = {
   listRuns: (n, limit = 100) => (stateFor(n).runs || []).slice(0, limit),
   reloadConfig, getConfig, writeConfig,
   listAvailableAgents, ensureAgent, isValidAgentName,
-  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, setDepsForTest: d => { deps = d || {}; } }
+  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, setDepsForTest: d => { deps = d || {}; } }
 };
