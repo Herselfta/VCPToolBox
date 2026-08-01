@@ -177,6 +177,7 @@ ip_blacklist.json
 /VectorStoreTDB/
 
 # 插件缓存文件
+Plugin/AgentHeartbeat/Plugin/AgentHeartbeat/state/
 Plugin/ArtistMatcher/artist_cache.json
 Plugin/DailyHot/dailyhot_cache.md
 Plugin/EmojiListGenerator/generated_lists/
