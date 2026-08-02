@@ -152,6 +152,38 @@ function moodGatedInterval(name, baseMinutes) {
   if (MOOD_GATE.expandLabels.some(s => label.includes(s))) scale = Math.max(scale, MOOD_GATE.expandScale);
   return clamp(base * scale, 5, 1440, base);
 }
+
+/**
+ * 向前端推送 Agent 主动消息（真根 A 修复）。
+ * 不再经 AgentMessage 插件（processToolCall→executePlugin 只返回结果，不触发
+ * webSocketPush 广播），而是直接 WebSocketServer.broadcast 到 VCPLog 通道——
+ * 与 Plugin.js 推 tool_approval_request 到 'VCPLog'（Plugin.js:1025）相同路径，
+ * 前端（VCPChat /VCPlog WS）能直接收到 {type:'agent_active_message', data:{Maid,message}}。
+ * 消息结构对齐 server.js webSocketPush 语义，VCPChat notificationRenderer 已支持
+ * agent_active_message 分支（署名持久气泡+未读红点）。
+ * 降级：webSocketServer 不可用（如纯单测）时返回 false，不抛错阻断心跳。
+ */
+function pushToFrontend(maidName, message) {
+  const wss = deps.pluginManager?.webSocketServer;
+  if (!wss || typeof wss.broadcast !== 'function') {
+    try {
+      // 降级：退回 AgentMessage 插件（若可达），避免心跳因 WS 缺失而中断
+      return deps.pluginManager?.processToolCall?.('AgentMessage', { Maid: maidName, message }) || false;
+    } catch (_) {
+      return false;
+    }
+  }
+  const payload = {
+    type: 'agent_active_message',
+    data: {
+      Maid: maidName,
+      message,
+      timestamp: new Date().toISOString(),
+    },
+  };
+  wss.broadcast(payload, 'VCPLog');
+  return true;
+}
 function listAvailableAgents() {
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
   if (!assistant?.listAgents) return { agents: [], configured: Object.keys(cfg.agents) };
@@ -214,7 +246,7 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
     await fsp.mkdir(cfg.stateDir, { recursive: true }); const lock = path.join(cfg.stateDir, `.${name}.run.lock`); await fsp.appendFile(lock, ''); release = await lockfile.lock(lock, { retries: 0, stale: cfg.maxRun * 1000, realpath: false });
     if (state.pendingDelivery?.message) {
       try {
-        await deps.pluginManager.processToolCall('AgentMessage', { Maid: name, message: state.pendingDelivery.message });
+        await pushToFrontend(name, state.pendingDelivery.message);
       } catch (error) {
         error.deliveryFailure = true;
         throw error;
@@ -257,7 +289,7 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
       const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary); state.lastSummary = text;
       if (isOkNoop(text)) state.lastStatus = 'ok_noop';
       else if (state.lastNotificationHash === hash(text)) state.lastStatus = 'deduped';
-      else { const message = trim(text, cfg.maxNotification); try { await deps.pluginManager.processToolCall('AgentMessage', { Maid: name, message }); } catch (error) { state.pendingDelivery = { message, hash: hash(text), failedAt: new Date().toISOString() }; error.deliveryFailure = true; throw error; } state.lastNotificationHash = hash(text); state.lastNotificationAt = new Date().toISOString(); state.pendingDelivery = null; state.lastStatus = 'notified'; }
+      else { const message = trim(text, cfg.maxNotification); try { await pushToFrontend(name, message); } catch (error) { state.pendingDelivery = { message, hash: hash(text), failedAt: new Date().toISOString() }; error.deliveryFailure = true; throw error; } state.lastNotificationHash = hash(text); state.lastNotificationAt = new Date().toISOString(); state.pendingDelivery = null; state.lastStatus = 'notified'; }
       state.consecutiveFailures = 0; state.lastError = null;
     }
     }
@@ -304,5 +336,5 @@ module.exports = {
   listRuns: (n, limit = 100) => (stateFor(n).runs || []).slice(0, limit),
   reloadConfig, getConfig, writeConfig,
   listAvailableAgents, ensureAgent, isValidAgentName,
-  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, setDepsForTest: d => { deps = d || {}; } }
+  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, setDepsForTest: d => { deps = d || {}; } }
 };

@@ -162,3 +162,38 @@ test('moodGatedInterval clamps to 5min floor', () => {
   assert.equal(_test.moodGatedInterval('I.R.I.S.', 8), 5);
   _test.setDepsForTest({});
 });
+
+test('pushToFrontend broadcasts agent_active_message to VCPLog when wss available', () => {
+  let broadcasted = null;
+  const wss = { broadcast: (payload, target) => { broadcasted = { payload, target }; } };
+  const pm = { webSocketServer: wss, processToolCall: () => { throw new Error('should not call AgentMessage'); } };
+  _test.setDepsForTest({ pluginManager: pm });
+  const ok = _test.pushToFrontend('I.R.I.S.', '主人，有 3 个逾期任务待处理。');
+  assert.equal(ok, true);
+  assert.ok(broadcasted, 'broadcast must be called');
+  assert.equal(broadcasted.target, 'VCPLog');
+  assert.equal(broadcasted.payload.type, 'agent_active_message');
+  assert.equal(broadcasted.payload.data.Maid, 'I.R.I.S.');
+  assert.equal(broadcasted.payload.data.message, '主人，有 3 个逾期任务待处理。');
+  assert.ok(broadcasted.payload.data.timestamp);
+  _test.setDepsForTest({});
+});
+
+test('pushToFrontend falls back to AgentMessage plugin when no wss', () => {
+  let calledArgs = null;
+  const pm = { webSocketServer: null, processToolCall: (n, args) => { calledArgs = { n, args }; return { status: 'success' }; } };
+  _test.setDepsForTest({ pluginManager: pm });
+  _test.pushToFrontend('I.R.I.S.', 'fallback msg');
+  assert.equal(calledArgs.n, 'AgentMessage');
+  assert.equal(calledArgs.args.Maid, 'I.R.I.S.');
+  assert.equal(calledArgs.args.message, 'fallback msg');
+  _test.setDepsForTest({});
+});
+
+test('pushToFrontend never throws when neither wss nor AgentMessage reachable', () => {
+  _test.setDepsForTest({});
+  let threw = null;
+  try { _test.pushToFrontend('I.R.I.S.', 'msg'); } catch (e) { threw = e; }
+  assert.equal(threw, null);
+  _test.setDepsForTest({});
+});
