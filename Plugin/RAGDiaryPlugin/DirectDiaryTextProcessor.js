@@ -169,7 +169,7 @@ class DirectDiaryTextProcessor {
 
     async tryRustBM25DiaryContentViaHttp(characterName, queryText, queryTokens, recentFiles, limit, mode) {
         const host = String(process.env.DAILY_NOTE_SEARCHER_HOST || '127.0.0.1');
-        const port = parseInt(process.env.DAILY_NOTE_SEARCHER_PORT || '38765', 10) || 38765;
+        const port = parseInt(process.env.DAILY_NOTE_SEARCHER_PORT || '45000', 10) || 45000;
         const timeoutMs = parseInt(process.env.DAILY_NOTE_SEARCHER_TIMEOUT || '60000', 10) || 60000;
         const payload = this.buildDailyNoteSearcherBM25Payload(characterName, queryText, queryTokens, limit, mode);
 
@@ -345,7 +345,7 @@ class DirectDiaryTextProcessor {
         if (!queryRegex) return null;
 
         const host = String(process.env.DAILY_NOTE_SEARCHER_HOST || '127.0.0.1');
-        const port = parseInt(process.env.DAILY_NOTE_SEARCHER_PORT || '38765', 10) || 38765;
+        const port = parseInt(process.env.DAILY_NOTE_SEARCHER_PORT || '45000', 10) || 45000;
         const timeoutMs = parseInt(process.env.DAILY_NOTE_SEARCHER_TIMEOUT || '60000', 10) || 60000;
         const prefilterLimit = Math.max(1, parseInt(limit, 10) || this.getBM25PrefilterLimit());
 

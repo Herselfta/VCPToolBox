@@ -21,8 +21,8 @@
     },
     "DAILY_NOTE_SEARCHER_PORT": {
       "type": "integer",
-      "description": "DailyNoteSearcher 常驻 HTTP 服务固定端口，供 RAGDiary 与其他模块统一调用。",
-      "default": 38765
+      "description": "DailyNoteSearcher 常驻 HTTP 服务固定端口。注意：本机 3876x 段被独占无法绑定，勿用 38765，建议 45000。",
+      "default": 45000
     },
     "DAILY_NOTE_SEARCHER_TIMEOUT": {
       "type": "integer",
