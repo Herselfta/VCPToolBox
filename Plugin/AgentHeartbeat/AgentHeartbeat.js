@@ -202,10 +202,11 @@ async function ensureAgent(name, options = {}) {
 function schedule(name, delay) { if (timers.has(name)) clearTimeout(timers.get(name)); if (stopping || !cfg.enabled || !cfg.agents[name]?.enabled) return; const t = setTimeout(() => run(name, 'interval').catch(() => {}), Math.max(0, delay)); t.unref?.(); timers.set(name, t); }
 function scheduleNext(name, minutes) { const agent = cfg.agents[name]; if (!agent) return; const when = nextActive(agent, new Date(Date.now() + minutes * 60000)); stateFor(name).nextDueAt = when.toISOString(); saveState(name).catch(() => {}); schedule(name, Math.max(0, when.getTime() - Date.now())); }
 async function run(name, reason = 'interval', force = false, requestedRunId = null) {
+  console.log(`[AgentHeartbeat] run triggered: name=${name} reason=${reason} force=${force} globalEnabled=${cfg.enabled} agentEnabled=${cfg.agents[name]?.enabled}`);
   queued.delete(name);
   if (stopping || running.has(name)) { stateFor(name).lastStatus = 'skipped_busy'; await saveState(name); return { status: 'skipped_busy' }; }
-  const agent = cfg.agents[name]; if (!agent || !cfg.enabled || (!agent.enabled && !force)) return { status: 'disabled' };
-  if (!force && !inActive(agent)) { scheduleNext(name, 0); return { status: 'outside_active' }; }
+  const agent = cfg.agents[name]; if (!agent || !cfg.enabled || (!agent.enabled && !force)) { console.warn(`[AgentHeartbeat] run aborted: agent=${name} disabled or global off`); return { status: 'disabled' }; }
+  if (!force && !inActive(agent)) { console.log(`[AgentHeartbeat] run skipped: ${name} outside active hours (${agent.activeHours?.start}-${agent.activeHours?.end})`); scheduleNext(name, 0); return { status: 'outside_active' }; }
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant'); if (!assistant) throw new Error('AgentAssistant service unavailable');
   const runId = requestedRunId || `hb-${Date.now()}-${hash(name).slice(0, 6)}`, started = Date.now(); running.add(name); let release;
   const state = stateFor(name); state.lastRunAt = new Date(started).toISOString();
@@ -247,7 +248,15 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
 }
 async function reloadConfig() { for (const t of timers.values()) clearTimeout(t); timers.clear(); readPluginConfig(); for (const name of Object.keys(cfg.agents)) { await loadState(name); const s = stateFor(name); const due = s.nextDueAt ? new Date(s.nextDueAt).getTime() : 0; schedule(name, due ? Math.max(0, due - Date.now()) : cfg.agents[name].intervalMinutes * 60000); } return getStatus(); }
 function getStatus() { return { enabled: cfg.enabled, agents: Object.keys(cfg.agents).map(name => ({ name, config: cfg.agents[name], ...stateFor(name), running: running.has(name) })) }; }
-async function initialize(config = {}, dependencies = {}) { deps = dependencies; injectedConfig = config; await reloadConfig(); }
+async function initialize(config = {}, dependencies = {}) { deps = dependencies; injectedConfig = config; await reloadConfig();
+  // 诊断日志：让初始化结果可见（此前静默，导致无法判断心跳是否挂载）
+  const agentSummary = Object.keys(cfg.agents).map(n => {
+    const s = stateFor(n); const a = cfg.agents[n];
+    return `${n}(enabled=${a?.enabled}, interval=${a?.intervalMinutes}min, nextDue=${s.nextDueAt || 'none'})`;
+  });
+  console.log(`[AgentHeartbeat] initialized: globalEnabled=${cfg.enabled}, agents=[${agentSummary.join('; ')}]`);
+  if (!cfg.enabled) console.warn('[AgentHeartbeat] ⚠️ 全局开关未启用（HEARTBEAT_ENABLED 非 true）——定时器不会挂载，心跳永不执行。');
+}
 async function shutdown() { stopping = true; for (const t of timers.values()) clearTimeout(t); timers.clear(); while (running.size) await new Promise(r => setTimeout(r, 50)); for (const n of states.keys()) await saveState(n); }
 async function processToolCall(args = {}) { const command = String(args.command || args.action || 'status').toLowerCase(); const name = args.agentName || args.agent_name; if (command === 'status') return getStatus(); if (command === 'reload') return reloadConfig(); if (!name || !cfg.agents[name]) throw new Error('Unknown agent'); if (command === 'trigger') return run(name, args.reason || 'manual', true); if (command === 'enable' || command === 'disable') { const config = getConfig(); config.agents[name].enabled = command === 'enable'; await atomicWrite(path.join(ROOT, 'config.json'), config); await reloadConfig(); if (command === 'enable') { stateFor(name).consecutiveFailures = 0; scheduleNext(name, cfg.agents[name].intervalMinutes); } return getStatus().agents.find(a => a.name === name); } throw new Error(`Unknown command: ${command}`); }
 function triggerAsync(name, reason = 'manual', force = true) { if (running.has(name) || queued.has(name)) return null; const runId = `hb-${Date.now()}-${hash(name).slice(0, 6)}`; queued.add(name); setImmediate(() => run(name, reason, force, runId).catch(() => { queued.delete(name); })); return runId; }
