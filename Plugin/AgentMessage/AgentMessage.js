@@ -58,6 +58,9 @@ async function main() {
         }
 
         stdout.write(JSON.stringify(outputJson, null, 2));
+        // 显式退出：stdio 同步插件输出完即退，避免 stdin/stdout pipe 监听挂起导致进程不退、
+        // 上游 PluginManager.executePlugin 的 'exit' 事件迟迟不触发、心跳 await 永不 resolve。
+        process.exit(0);
     });
 }
 
