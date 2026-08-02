@@ -233,7 +233,26 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
     else {
       const moodBrief = moodBriefForAgent(name);
       const moodBlock = moodBrief ? `\n当前心理状态：${moodBrief}\n` : '';
-      const prompt = `你正在执行一次系统心跳巡检。\n读取指定的心跳清单，并严格按清单检查。只能使用本次提供的工具。不要重复已经在历史摘要中确认过的事项。如果没有需要用户知道或处理的事情，只回复 HEARTBEAT_OK。如果有事项，只输出一条简洁、可执行的提醒，不要解释心跳机制。不要调用 AgentAssistant、AgentHeartbeat 或 AgentMessage。${moodBlock}\n心跳清单：\n${checklist}\n\n最近摘要：${state.lastSummary || '[无]'}\n当前时间：${new Date().toISOString()}\n运行 ID：${runId}\n允许工具：${agent.allowedTools.join(', ') || '[无]'}`;
+      const prompt = [
+        '你正在执行一次系统心跳巡检。',
+        '读取指定的心跳清单，并严格按清单检查。只能使用本次提供的工具。',
+        '',
+        '【输出格式——极其重要】',
+        '- 如需调工具查询，必须使用 VCP 标准协议块 <<<[TOOL_REQUEST]>>> ... <<<[END_TOOL_REQUEST]>>>，用「始」「末」包裹参数值。系统会执行工具并把结果回填给你，你继续推理。',
+        '- 禁止输出 <｜DSML｜...>、JSON function-call 等任何其它工具语法——它们不会被系统执行，会被原样当作最终回复。',
+        '- 工具循环结束后，如果确实有需要用户知道的事，用一句自然语言提醒（像你亲自跟主人说话），不要包含任何工具协议块。',
+        '- 如果没有需要用户知道的事，只回复 HEARTBEAT_OK。',
+        '- 不要解释心跳机制。不要调用 AgentAssistant、AgentHeartbeat 或 AgentMessage。',
+        moodBlock ? `当前心理状态：${moodBrief}` : '',
+        '',
+        '心跳清单：',
+        checklist,
+        '',
+        `最近摘要：${state.lastSummary || '[无]'}`,
+        `当前时间：${new Date().toISOString()}`,
+        `运行 ID：${runId}`,
+        `允许工具：${agent.allowedTools.join(', ') || '[无]'}`,
+      ].filter(Boolean).join('\n');
       const result = await Promise.race([assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent.allowedTools.join(',') }), new Promise((_, reject) => setTimeout(() => reject(new Error('heartbeat timeout')), cfg.maxRun * 1000))]);
       const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary); state.lastSummary = text;
       if (isOkNoop(text)) state.lastStatus = 'ok_noop';
