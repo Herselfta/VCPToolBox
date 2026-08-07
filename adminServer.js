@@ -83,152 +83,125 @@ const adminAuth = (req, res, next) => {
     req.path.startsWith(p)
   );
 
-  if (publicPaths.includes(req.path)) {
-    return next();
-  }
-
-  let clientIp = req.ip;
-  if (clientIp && clientIp.substr(0, 7) === "::ffff:") {
-    clientIp = clientIp.substr(7);
-  }
-
-  // 检查管理员凭据是否已配置
-  if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
-    console.error(
-      "[AdminServer] AdminUsername or AdminPassword not set in config.env."
-    );
-    if (
-      req.path.startsWith("/admin_api") ||
-      (req.headers.accept && req.headers.accept.includes("application/json"))
-    ) {
-      return res
-        .status(503)
-        .json({ error: "Admin credentials not configured." });
+    if (publicPaths.includes(req.path)) {
+        return next();
     }
-    return res
-      .status(503)
-      .send("<h1>503</h1><p>Admin credentials not configured.</p>");
-  }
 
-  // 检查 IP 是否被临时封禁
-  const blockInfo = tempBlocks.get(clientIp);
-  if (blockInfo && Date.now() < blockInfo.expires && !isReadOnlyPath) {
-    const timeLeft = Math.ceil((blockInfo.expires - Date.now()) / 1000 / 60);
-    res.setHeader(
-      "Retry-After",
-      Math.ceil((blockInfo.expires - Date.now()) / 1000)
-    );
-    return res.status(429).json({
-      error: "Too Many Requests",
-      message: `您的IP已被暂时封禁。请在 ${timeLeft} 分钟后重试。`,
-    });
-  }
+    // ========== 修复：AdminPanel 静态外壳不参与防暴力计数 ==========
+    // 只有 /admin_api/* 真实接口才需要防暴力破解。此前 /AdminPanel/ 下的
+    // HTML/JS/CSS/图片/字体等前端资源也计入「无凭据访问」计数，管理员 cookie
+    // 一过期，一次页面刷新就能攒满 100 次从而被误伤封禁（15 分钟）。
+    // 这里把非 API 的前端资源整体放行：它们只是静态外壳不含数据，安全面不变，
+    // 数据与操作全部收在 /admin_api/* 下，依旧受完整鉴权保护。
+    const isAdminApiRequest = req.path.startsWith('/admin_api');
+    if ((req.path.startsWith('/AdminPanel') || req.path.startsWith('/AdminPanelLegacy')) && !isAdminApiRequest) {
+        return next();
+    }
 
-  // 获取凭据（优先 Header，其次 Cookie）
-  let credentials = basicAuth(req);
-  if (!credentials && req.headers.cookie) {
-    const cookies = req.headers.cookie.split(";").reduce((acc, cookie) => {
-      const [key, value] = cookie.trim().split("=");
-      acc[key] = value;
-      return acc;
-    }, {});
+    let clientIp = req.ip;
+    if (clientIp && clientIp.substr(0, 7) === '::ffff:') {
+        clientIp = clientIp.substr(7);
+    }
 
-    if (cookies.admin_auth) {
-      try {
-        const authValue = decodeURIComponent(cookies.admin_auth);
-        if (authValue.startsWith("Basic ")) {
-          const base64Credentials = authValue.substring(6);
-          const decodedCredentials = Buffer.from(
-            base64Credentials,
-            "base64"
-          ).toString("utf8");
-          const [name, pass] = decodedCredentials.split(":");
-          if (name && pass) credentials = { name, pass };
+    // 检查管理员凭据是否已配置
+    if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
+        console.error('[AdminServer] AdminUsername or AdminPassword not set in config.env.');
+        if (req.path.startsWith('/admin_api') || (req.headers.accept && req.headers.accept.includes('application/json'))) {
+            return res.status(503).json({ error: 'Admin credentials not configured.' });
         }
-      } catch (e) {
-        // ignore
-      }
+        return res.status(503).send('<h1>503</h1><p>Admin credentials not configured.</p>');
     }
-  }
 
-  // 验证凭据
-  if (
-    !credentials ||
-    credentials.name !== ADMIN_USERNAME ||
-    credentials.pass !== ADMIN_PASSWORD
-  ) {
-    // 🌟 关键修复：只有当用户主动提供了凭据（但凭据错误）时才计入失败次数
-    // 当 credentials 为 null 时（如 cookie 过期、用户登出后面板后台轮询），
-    // 不计入失败次数，避免面板挂着时 cookie 过期导致立即封禁 IP
-    const isActiveLoginAttempt = !!credentials;
-    if (clientIp && !isReadOnlyPath && isActiveLoginAttempt) {
-      const now = Date.now();
-      let attemptInfo = loginAttempts.get(clientIp) || {
-        count: 0,
-        firstAttempt: now,
-      };
-      if (now - attemptInfo.firstAttempt > LOGIN_ATTEMPT_WINDOW) {
-        attemptInfo = { count: 0, firstAttempt: now };
-      }
-      attemptInfo.count++;
-      if (attemptInfo.count >= MAX_LOGIN_ATTEMPTS) {
-        tempBlocks.set(clientIp, { expires: now + TEMP_BLOCK_DURATION });
-        loginAttempts.delete(clientIp);
-      } else {
-        loginAttempts.set(clientIp, attemptInfo);
-      }
-    }
-    // 🌟 防DDoS：无凭据访问独立计数，阈值更宽松（不影响正常 cookie 过期场景）
-    else if (clientIp && !isReadOnlyPath) {
-      const now = Date.now();
-      let accessInfo = noCredentialAccess.get(clientIp) || {
-        count: 0,
-        firstAccess: now,
-      };
-
-      if (now - accessInfo.firstAccess > LOGIN_ATTEMPT_WINDOW) {
-        accessInfo = { count: 0, firstAccess: now };
-      }
-
-      accessInfo.count++;
-
-      if (accessInfo.count >= MAX_NO_CREDENTIAL_REQUESTS) {
-        console.warn(
-          `[AdminServer] IP ${clientIp} blocked for ${
-            NO_CREDENTIAL_BLOCK_DURATION / 60000
-          } min — excessive unauthenticated requests (${
-            accessInfo.count
-          }/${MAX_NO_CREDENTIAL_REQUESTS}).`
-        );
-        tempBlocks.set(clientIp, {
-          expires: now + NO_CREDENTIAL_BLOCK_DURATION,
+    // 检查 IP 是否被临时封禁
+    const blockInfo = tempBlocks.get(clientIp);
+    if (blockInfo && Date.now() < blockInfo.expires && !isReadOnlyPath) {
+        const timeLeft = Math.ceil((blockInfo.expires - Date.now()) / 1000 / 60);
+        res.setHeader('Retry-After', Math.ceil((blockInfo.expires - Date.now()) / 1000));
+        return res.status(429).json({
+            error: 'Too Many Requests',
+            message: `您的IP已被暂时封禁。请在 ${timeLeft} 分钟后重试。`
         });
-        noCredentialAccess.delete(clientIp);
-      } else {
-        noCredentialAccess.set(clientIp, accessInfo);
-        if (accessInfo.count % 10 === 0) {
-          console.log(
-            `[AdminServer] Unauthenticated access from IP: ${clientIp}. Count: ${accessInfo.count}/${MAX_NO_CREDENTIAL_REQUESTS}`
-          );
+    }
+
+    // 获取凭据（优先 Header，其次 Cookie）
+    let credentials = basicAuth(req);
+    if (!credentials && req.headers.cookie) {
+        const cookies = req.headers.cookie.split(';').reduce((acc, cookie) => {
+            const [key, value] = cookie.trim().split('=');
+            acc[key] = value;
+            return acc;
+        }, {});
+
+        if (cookies.admin_auth) {
+            try {
+                const authValue = decodeURIComponent(cookies.admin_auth);
+                if (authValue.startsWith('Basic ')) {
+                    const base64Credentials = authValue.substring(6);
+                    const decodedCredentials = Buffer.from(base64Credentials, 'base64').toString('utf8');
+                    const [name, pass] = decodedCredentials.split(':');
+                    if (name && pass) credentials = { name, pass };
+                }
+            } catch (e) {
+                // ignore
+            }
         }
-      }
     }
 
-    if (
-      isVerifyEndpoint ||
-      req.path.startsWith("/admin_api") ||
-      (req.headers.accept && req.headers.accept.includes("application/json"))
-    ) {
-      return res.status(401).json({ error: "Unauthorized" });
-    } else {
-      // 所有未认证的页面请求（包括根路径 /）统一重定向到登录页
-      return res.redirect("/AdminPanel/login.html");
-    }
-  }
+    // 验证凭据
+    if (!credentials || credentials.name !== ADMIN_USERNAME || credentials.pass !== ADMIN_PASSWORD) {
+        // 🌟 关键修复：只有当用户主动提供了凭据（但凭据错误）时才计入失败次数
+        // 当 credentials 为 null 时（如 cookie 过期、用户登出后面板后台轮询），
+        // 不计入失败次数，避免面板挂着时 cookie 过期导致立即封禁 IP
+        const isActiveLoginAttempt = !!credentials;
+        if (clientIp && !isReadOnlyPath && isActiveLoginAttempt) {
+            const now = Date.now();
+            let attemptInfo = loginAttempts.get(clientIp) || { count: 0, firstAttempt: now };
+            if (now - attemptInfo.firstAttempt > LOGIN_ATTEMPT_WINDOW) {
+                attemptInfo = { count: 0, firstAttempt: now };
+            }
+            attemptInfo.count++;
+            if (attemptInfo.count >= MAX_LOGIN_ATTEMPTS) {
+                tempBlocks.set(clientIp, { expires: now + TEMP_BLOCK_DURATION });
+                loginAttempts.delete(clientIp);
+            } else {
+                loginAttempts.set(clientIp, attemptInfo);
+            }
+        }
+        // 🌟 防DDoS：无凭据访问独立计数，阈值更宽松（不影响正常 cookie 过期场景）
+        else if (clientIp && !isReadOnlyPath) {
+            const now = Date.now();
+            let accessInfo = noCredentialAccess.get(clientIp) || { count: 0, firstAccess: now };
 
-  // 认证成功
-  if (clientIp) loginAttempts.delete(clientIp);
-  return next();
+            if (now - accessInfo.firstAccess > LOGIN_ATTEMPT_WINDOW) {
+                accessInfo = { count: 0, firstAccess: now };
+            }
+
+            accessInfo.count++;
+
+            if (accessInfo.count >= MAX_NO_CREDENTIAL_REQUESTS) {
+                console.warn(`[AdminServer] IP ${clientIp} blocked for ${NO_CREDENTIAL_BLOCK_DURATION / 60000} min — excessive unauthenticated requests (${accessInfo.count}/${MAX_NO_CREDENTIAL_REQUESTS}).`);
+                tempBlocks.set(clientIp, { expires: now + NO_CREDENTIAL_BLOCK_DURATION });
+                noCredentialAccess.delete(clientIp);
+            } else {
+                noCredentialAccess.set(clientIp, accessInfo);
+                if (accessInfo.count % 10 === 0) {
+                    console.log(`[AdminServer] Unauthenticated access from IP: ${clientIp}. Count: ${accessInfo.count}/${MAX_NO_CREDENTIAL_REQUESTS}`);
+                }
+            }
+        }
+
+        if (isVerifyEndpoint || req.path.startsWith('/admin_api') ||
+            (req.headers.accept && req.headers.accept.includes('application/json'))) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        } else {
+            // 所有未认证的页面请求（包括根路径 /）统一重定向到登录页
+            return res.redirect('/AdminPanel/login.html');
+        }
+    }
+
+    // 认证成功
+    if (clientIp) loginAttempts.delete(clientIp);
+    return next();
 };
 
 app.use(adminAuth);

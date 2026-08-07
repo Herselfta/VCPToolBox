@@ -19,7 +19,20 @@
     "HEARTBEAT_RETRY_MINUTES": { "type": "number", "default": 5 },
     "HEARTBEAT_MAX_CONSECUTIVE_FAILURES": { "type": "number", "default": 3 },
     "HEARTBEAT_RUN_HISTORY_LIMIT": { "type": "number", "default": 100 },
-    "HEARTBEAT_STATE_DIR": { "type": "string", "default": "./Plugin/AgentHeartbeat/state" }
+    "HEARTBEAT_STATE_DIR": { "type": "string", "default": "./state" },
+    "HEARTBEAT_PROACTIVE_ENABLED": { "type": "boolean", "default": true },
+    "HEARTBEAT_TICK_MINUTES": { "type": "number", "default": 5 },
+    "HEARTBEAT_IDLE_ENABLED": { "type": "boolean", "default": true },
+    "HEARTBEAT_IDLE_THRESHOLD_MINUTES": { "type": "number", "default": 90 },
+    "HEARTBEAT_IDLE_COOLDOWN_MINUTES": { "type": "number", "default": 180 },
+    "HEARTBEAT_TIMENODE_ENABLED": { "type": "boolean", "default": true },
+    "HEARTBEAT_TIMENODES": { "type": "string", "default": "08:30=早安,12:30=午间,18:30=傍晚,23:00=深夜" },
+    "HEARTBEAT_MOODSHIFT_ENABLED": { "type": "boolean", "default": true },
+    "HEARTBEAT_MOODSHIFT_COOLDOWN_MINUTES": { "type": "number", "default": 180 },
+    "HEARTBEAT_SPONTANEOUS_ENABLED": { "type": "boolean", "default": true },
+    "HEARTBEAT_SPONTANEOUS_INTERVAL_MINUTES": { "type": "number", "default": 240 },
+    "HEARTBEAT_MAX_PROACTIVE_PER_DAY": { "type": "number", "default": 8 },
+    "HEARTBEAT_MIN_PROACTIVE_GAP_MINUTES": { "type": "number", "default": 45 }
   },
   "capabilities": {
     "invocationCommands": [{

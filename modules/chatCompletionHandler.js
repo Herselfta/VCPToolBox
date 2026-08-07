@@ -8,6 +8,7 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const finalContextStore = require('./finalContextStore.js');
+const conversationShadow = require('./conversationShadow.js');
 
 // 多模态配置真相源（JSON 优先 + 热更新），用于在请求时动态拉取 MultiModalForceTranslateModels
 let multiModalConfigStore = null;
@@ -737,6 +738,14 @@ class ChatCompletionHandler {
     const requestPreprocessorConfig = vcpchatExtensions
       ? { vcpchatExtensions }
       : {};
+    // 会话影子：把本次请求的尾部消息与 lastActivity 同步进服务端内存，
+    // 供 AgentHeartbeat 主动机制读取「最近在聊什么 / 多久没互动」。
+    // 必须在转发上游前同步（此时是前端原始全量历史）；下一轮回自带助手回复，最终一致。
+    try {
+      if (vcpchatExtensions) conversationShadow.syncFromRequest(vcpchatExtensions, originalBody.messages);
+    } catch (shadowError) {
+      console.error('[ConversationShadow] sync failed (non-fatal):', shadowError.message);
+    }
     const isOriginalRequestStreaming = originalBody.stream === true;
     const responseCacheKey = this.responseReplayCache.buildKey(clientIp, id);
 

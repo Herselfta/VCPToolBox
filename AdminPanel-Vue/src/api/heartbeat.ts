@@ -49,6 +49,22 @@ export interface AvailableAgentsResponse {
   configured: string[]
 }
 
+export interface ScenarioConfig {
+  proactiveEnabled: boolean
+  tickMinutes: number
+  idleEnabled: boolean
+  idleThreshold: number
+  idleCooldown: number
+  timeNodeEnabled: boolean
+  timeNodes: string
+  moodShiftEnabled: boolean
+  moodShiftCooldown: number
+  spontaneousEnabled: boolean
+  spontaneousInterval: number
+  maxProactivePerDay: number
+  minProactiveGap: number
+}
+
 const quiet: RequestUiOptions = { showLoader: false }
 
 export const heartbeatApi = {
@@ -85,5 +101,13 @@ export const heartbeatApi = {
       method: 'PUT',
       body: { content }
     }),
-  reload: () => requestWithUi<HeartbeatStatus>({ url: '/admin_api/heartbeat/reload', method: 'POST' })
+  reload: () => requestWithUi<HeartbeatStatus>({ url: '/admin_api/heartbeat/reload', method: 'POST' }),
+  scenarioConfig: (ui = quiet) =>
+    requestWithUi<ScenarioConfig>({ url: '/admin_api/heartbeat/scenario-config' }, ui),
+  saveScenarioConfig: (patch: Partial<ScenarioConfig>) =>
+    requestWithUi<ScenarioConfig>({
+      url: '/admin_api/heartbeat/scenario-config',
+      method: 'PUT',
+      body: patch
+    })
 }

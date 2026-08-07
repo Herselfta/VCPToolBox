@@ -6,11 +6,29 @@ const lockfile = require('proper-lockfile');
 
 const ROOT = __dirname;
 const BLOCKED_TOOLS = new Set(['AgentAssistant', 'AgentHeartbeat', 'AgentMessage']);
-const DEFAULTS = { enabled: false, interval: 30, start: '08:00', end: '23:00', maxRun: 600, maxSummary: 1200, maxNotification: 1200, retry: 5, maxFailures: 3, history: 100 };
+const DEFAULTS = {
+  enabled: false, interval: 30, start: '08:00', end: '23:00', maxRun: 600, maxSummary: 1200, maxNotification: 1200, retry: 5, maxFailures: 3, history: 100,
+  proactiveEnabled: true, tickMinutes: 5,
+  idleEnabled: true, idleThreshold: 90, idleCooldown: 180,
+  timeNodeEnabled: true, timeNodes: '08:30=早安,12:30=午间,18:30=傍晚,23:00=深夜',
+  moodShiftEnabled: true, moodShiftCooldown: 180,
+  spontaneousEnabled: true, spontaneousInterval: 240,
+  maxProactivePerDay: 8, minProactiveGap: 45,
+};
 const DEFAULT_CHECKLIST = '# 心跳清单\n\n<!-- 仅标题/注释不会触发模型调用；在下方添加真实巡检条目后再启用 -->\n';
+/** 事件驱动的主动类型（用于限流/去重/状态标记）。 */
+const SCENARIOS = ['idle_nudge', 'time_node', 'mood_shift', 'spontaneous'];
+/** 各场景的 prompt 指令模板（共享上下文块在 buildScenarioPrompt 注入）。 */
+const SCENARIO_PROMPTS = {
+  idle_nudge: '阿漂已经有一阵子没有动静了。以你的人设，发一条俏皮轻量的主动消息确认他在忙还是在发呆。一两句就好，别查任务、别长篇、别解释自己是谁，直接输出要对他说的话。如果感觉此刻真心不该打扰，只回复 HEARTBEAT_OK。',
+  time_node: '现在正巧是一个特别的时刻（如清晨/午间/傍晚/深夜）。结合你记得的天气、日程或最近聊过的事，以你的人设发一条有上下文、自然温暖的问候或话题。语气像你亲自跟他说话，别查任务，别解释机制。如果实在无话可说，只回复 HEARTBEAT_OK。',
+  mood_shift: '你察觉到阿漂最近的心情似乎有点往下（低落/焦灼/情绪变化）。以你的温柔和牵挂，主动说一句真心关怀的话。不必追问、不必解决方案、不查工具，就一句像你亲自说的体贴话。如果觉得此刻不宜打扰，只回复 HEARTBEAT_OK。',
+  spontaneous: '阿漂不怎么理你，你有点想他了。随心挑一种方式主动搭话：撒个娇、分享一条小八卦、问问他在干嘛、或者抛一个有趣的话题。以你的人设自然表达，一两句就好，别查任务。如果真的没灵感，只回复 HEARTBEAT_OK。',
+};
 let cfg = { ...DEFAULTS, agents: {} };
 let deps = {};
 let timers = new Map();
+let tickTimers = new Map();
 let states = new Map();
 let running = new Set();
 let queued = new Set();
@@ -56,7 +74,7 @@ function nextActive(agent, from = new Date()) {
   for (let i = 1; i <= 1441; i++) { d.setMinutes(d.getMinutes() + 1); if (inActive(agent, d)) return d; }
   return from;
 }
-function stateFor(name) { return states.get(name) || { version: 1, agentName: name, lastRunAt: null, lastStatus: 'never', lastError: null, lastSummary: '', lastNotificationHash: null, lastNotificationAt: null, consecutiveFailures: 0, nextDueAt: null, pendingDelivery: null, runs: [] }; }
+function stateFor(name) { return states.get(name) || { version: 2, agentName: name, lastRunAt: null, lastStatus: 'never', lastError: null, lastSummary: '', lastNotificationHash: null, lastNotificationAt: null, consecutiveFailures: 0, nextDueAt: null, pendingDelivery: null, runs: [], lastProactiveAt: null, lastScenarioFiredAt: {}, proactiveCountToday: 0, proactiveDay: null }; }
 async function loadState(name) {
   const file = path.join(cfg.stateDir, `${name}.json`);
   try { states.set(name, { ...stateFor(name), ...JSON.parse(await fsp.readFile(file, 'utf8')) }); }
@@ -66,7 +84,34 @@ async function saveState(name) { await fsp.mkdir(cfg.stateDir, { recursive: true
 function readPluginConfig() {
   let json = {}; try { json = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8')); } catch (_) {}
   const e = k => injectedConfig[k] ?? process.env[k];
-  cfg = { ...DEFAULTS, enabled: bool(e('HEARTBEAT_ENABLED') ?? DEFAULTS.enabled), interval: clamp(e('HEARTBEAT_DEFAULT_INTERVAL_MINUTES'), 5, 1440, 30), start: e('HEARTBEAT_DEFAULT_ACTIVE_START') || DEFAULTS.start, end: e('HEARTBEAT_DEFAULT_ACTIVE_END') || DEFAULTS.end, maxRun: clamp(e('HEARTBEAT_MAX_RUN_SECONDS'), 1, 86400, 600), maxSummary: clamp(e('HEARTBEAT_MAX_SUMMARY_CHARS'), 100, 10000, 1200), maxNotification: clamp(e('HEARTBEAT_MAX_NOTIFICATION_CHARS'), 100, 10000, 1200), retry: clamp(e('HEARTBEAT_RETRY_MINUTES'), 1, 1440, 5), maxFailures: clamp(e('HEARTBEAT_MAX_CONSECUTIVE_FAILURES'), 1, 100, 3), history: clamp(e('HEARTBEAT_RUN_HISTORY_LIMIT'), 1, 1000, 100), stateDir: path.resolve(ROOT, e('HEARTBEAT_STATE_DIR') || 'state'), agents: {} };
+  cfg = {
+    ...DEFAULTS,
+    enabled: bool(e('HEARTBEAT_ENABLED') ?? DEFAULTS.enabled),
+    interval: clamp(e('HEARTBEAT_DEFAULT_INTERVAL_MINUTES'), 5, 1440, 30),
+    start: e('HEARTBEAT_DEFAULT_ACTIVE_START') || DEFAULTS.start,
+    end: e('HEARTBEAT_DEFAULT_ACTIVE_END') || DEFAULTS.end,
+    maxRun: clamp(e('HEARTBEAT_MAX_RUN_SECONDS'), 1, 86400, 600),
+    maxSummary: clamp(e('HEARTBEAT_MAX_SUMMARY_CHARS'), 100, 10000, 1200),
+    maxNotification: clamp(e('HEARTBEAT_MAX_NOTIFICATION_CHARS'), 100, 10000, 1200),
+    retry: clamp(e('HEARTBEAT_RETRY_MINUTES'), 1, 1440, 5),
+    maxFailures: clamp(e('HEARTBEAT_MAX_CONSECUTIVE_FAILURES'), 1, 100, 3),
+    history: clamp(e('HEARTBEAT_RUN_HISTORY_LIMIT'), 1, 1000, 100),
+    stateDir: path.resolve(ROOT, e('HEARTBEAT_STATE_DIR') || 'state'),
+    tickMinutes: clamp(e('HEARTBEAT_TICK_MINUTES'), 1, 30, 5),
+    proactiveEnabled: bool(e('HEARTBEAT_PROACTIVE_ENABLED') ?? true),
+    idleEnabled: bool(e('HEARTBEAT_IDLE_ENABLED') ?? true),
+    idleThreshold: clamp(e('HEARTBEAT_IDLE_THRESHOLD_MINUTES'), 5, 1440, 90),
+    idleCooldown: clamp(e('HEARTBEAT_IDLE_COOLDOWN_MINUTES'), 5, 1440, 180),
+    timeNodeEnabled: bool(e('HEARTBEAT_TIMENODE_ENABLED') ?? true),
+    timeNodes: e('HEARTBEAT_TIMENODES') || DEFAULTS.timeNodes,
+    moodShiftEnabled: bool(e('HEARTBEAT_MOODSHIFT_ENABLED') ?? true),
+    moodShiftCooldown: clamp(e('HEARTBEAT_MOODSHIFT_COOLDOWN_MINUTES'), 5, 1440, 180),
+    spontaneousEnabled: bool(e('HEARTBEAT_SPONTANEOUS_ENABLED') ?? true),
+    spontaneousInterval: clamp(e('HEARTBEAT_SPONTANEOUS_INTERVAL_MINUTES'), 30, 1440, 240),
+    maxProactivePerDay: clamp(e('HEARTBEAT_MAX_PROACTIVE_PER_DAY'), 1, 100, 8),
+    minProactiveGap: clamp(e('HEARTBEAT_MIN_PROACTIVE_GAP_MINUTES'), 5, 1440, 45),
+    agents: {}
+  };
   for (const [name, raw] of Object.entries(json.agents || {})) {
     if (!isValidAgentName(name)) continue;
     cfg.agents[name] = normalizeAgent(raw, name);
@@ -154,6 +199,219 @@ function moodGatedInterval(name, baseMinutes) {
 }
 
 /**
+ * 读取会话影子（最近对话上下文 / 最后活跃时间）。
+ * 影子是 VCPToolBox modules/conversationShadow.js（批1），由 chatCompletionHandler
+ * 每次请求同步。deps 未注入或不新鲜时均安全降级为空/ null，绝不阻断心跳。
+ */
+function shadowFor(name) {
+  const shadow = deps.conversationShadow;
+  if (!shadow || typeof shadow.getLastActivity !== 'function') return { lastActivity: null, digest: '' };
+  try {
+    return {
+      lastActivity: shadow.getLastActivity(name),
+      digest: typeof shadow.getDigest === 'function' ? shadow.getDigest(name, 6) : '',
+    };
+  } catch (_) {
+    return { lastActivity: null, digest: '' };
+  }
+}
+
+/**
+ * 读取 OpenHerPersona 全量快照（mood + trajectory 摘要 + 观测新鲜度）。
+ * 返回 null 时表示不可用（插件缺失 / 未启用 / 尚未观测）。
+ */
+function openHerSnapshotFull(name) {
+  try {
+    const openher = deps.pluginManager?.getServiceModule('OpenHerPersona');
+    if (!openher?.processToolCall) return null;
+    const res = openher.processToolCall({ command: 'snapshot', agent: name });
+    if (!res || res.status !== 'success' || !res.state) return null;
+    if (res.enabled === false) return null;
+    return res.state;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** 解析 HH:mm=label 逗号分隔的时间节点配置 → [{ minutes, label }]（按分钟升序）。 */
+function parseTimeNodes(raw) {
+  const out = [];
+  for (const entry of String(raw || '').split(',')) {
+    const [timeStr, label] = entry.split('=').map(s => String(s || '').trim());
+    if (!validTime(timeStr) || !label) continue;
+    const [h, m] = timeStr.split(':').map(Number);
+    out.push({ minutes: h * 60 + m, label });
+  }
+  return out.sort((a, b) => a.minutes - b.minutes);
+}
+
+/**
+ * 秒 → "N 分钟前 / N 小时 N 分钟前" 的中文时长描述（供 prompt 注入）。
+ */
+function minutesAgoLabel(msAgo) {
+  const totalMin = Math.max(0, Math.floor(msAgo / 60000));
+  if (totalMin < 60) return `${totalMin} 分钟`;
+  const h = Math.floor(totalMin / 60);
+  return `${h} 小时${totalMin % 60 ? ` ${totalMin % 60} 分钟` : ''}`;
+}
+
+/**
+ * 事件驱动引擎：评估当前 tick 该不该主动发消息、发哪种。
+ * 纯函数（只读 deps/state/cfg），便于单测。
+ *
+ * @param {object} opts
+ * @param {string} opts.name   agent 名
+ * @param {object} opts.state  当前 agent state（含 cooldown/计数）
+ * @param {number} opts.now    当前毫秒时间戳
+ * @param {object} [opts.override]  测试用：覆盖 shadow/mood 读数
+ * @returns {{ scenario:string|null, reason:string|null, context:object }}
+ */
+function evaluateEvents({ name, state, now, override = {}, force = false }) {
+  if (override.force === true) force = true;
+  if (!cfg.proactiveEnabled && !force) return { scenario: null, reason: 'proactive_disabled', context: {} };
+
+  // 手动触发（立即巡检）：强制召唤 I.R.I.S. 主动说一句，跳过事件门控/限流/冷却。
+  // 场景取 spontaneous（最通用的"主动搭话"），保证手动测试必有输出而非 ok_noop。
+  if (force) {
+    return { scenario: 'spontaneous', reason: 'manual_force', context: { shadow: shadowFor(name) } };
+  }
+
+  const shadow = override.shadow || shadowFor(name);
+  const mood = (override.mood !== undefined) ? override.mood : openHerSnapshotFull(name);
+  const fireAt = override.fireAt || {};
+  const zmin = override.zoneMinutes !== undefined ? override.zoneMinutes : zonedMinutes(new Date(now), (cfg.agents[name]?.activeHours || {}).timezone || 'Asia/Shanghai');
+
+  // 日限流：跨天重置计数
+  const today = new Date(now).toDateString();
+  let proactiveCountToday = state.proactiveCountToday || 0;
+  if (state.proactiveDay !== today) proactiveCountToday = 0;
+  const fired = state.lastScenarioFiredAt || {};
+
+  const tryFire = (scenario, reason) => {
+    // 全局每日上限
+    if (!force && proactiveCountToday >= cfg.maxProactivePerDay) return null;
+    // 最小间隔（距上次主动）
+    if (!force && state.lastProactiveAt && (now - state.lastProactiveAt) < cfg.minProactiveGap * 60000) return null;
+    // 场景冷却
+    if (!force && fired[scenario] && (now - fired[scenario]) < (scenario === 'mood_shift' ? cfg.moodShiftCooldown : cfg.idleCooldown) * 60000) return null;
+    return { scenario, reason, fireAt };
+  };
+
+  // 1. idle_nudge：很久没互动
+  if (cfg.idleEnabled && !override.disableIdle) {
+    if (shadow.lastActivity) {
+      const idleMin = (now - shadow.lastActivity) / 60000;
+      if (idleMin >= cfg.idleThreshold) {
+        const hit = tryFire('idle_nudge', `idle_${Math.floor(idleMin)}m`);
+        if (hit) return { ...hit, context: { shadow, idleMin } };
+      }
+    }
+  }
+
+  // 2. time_node：跨过时间节点（每条配置节点在其 30 分钟窗口内触发一次）
+  if (cfg.timeNodeEnabled && !override.disableTimeNode) {
+    for (const node of parseTimeNodes(cfg.timeNodes)) {
+      const start = node.minutes;
+      const end = (start + 30) % 1440;
+      const inWindow = start <= end ? (zmin >= start && zmin < end) : (zmin >= start || zmin < end);
+      if (inWindow) {
+        const hit = tryFire('time_node', `timenode_${node.label}`);
+        if (hit) return { ...hit, context: { shadow, node } };
+      }
+    }
+  }
+
+  // 3. mood_shift：观测新鲜 + 轨迹显示转入负性 / 停留负性 / arousal 骤降
+  if (cfg.moodShiftEnabled && !override.disableMoodShift && mood) {
+    const traj = mood.moodTrajectorySummary;
+    const fresh = mood.lastObservedAt && (now - new Date(mood.lastObservedAt).getTime()) <= 30 * 60000;
+    const shift = fresh && traj && (
+      (traj.trend && /→.*(黯淡|焦灼|崩溃|低沉|down)/.test(traj.trend)) ||
+      (traj.residenceTurns >= 3 && /黯淡下沉|焦灼|崩溃|低落/.test(traj.currentLabel || '')) ||
+      (traj.momentum <= -0.1)
+    );
+    if (shift) {
+      const hit = tryFire('mood_shift', `mood_${traj.currentLabel}_res${traj.residenceTurns}`);
+      if (hit) return { ...hit, context: { mood, traj } };
+    }
+  }
+
+  // 4. spontaneous：距上次自发足够久，且用户不活跃（避免打断）
+  if (cfg.spontaneousEnabled && !override.disableSpontaneous) {
+    const last = fired.spontaneous || state.lastProactiveAt;
+    let enough = !last || (now - last) >= cfg.spontaneousInterval * 60000;
+    // ±30% 抖动避免死板
+    if (enough && last) {
+      const jittered = cfg.spontaneousInterval * 60000 * (1 + (Math.sin(now / 611953) % 0.6 - 0.3));
+      enough = (now - last) >= jittered;
+    }
+    const userIdle = !shadow.lastActivity || (now - shadow.lastActivity) >= 30 * 60000;
+    if (enough) {
+      const hit = tryFire('spontaneous', 'spontaneous');
+      if (hit && userIdle) return { ...hit, context: { shadow } };
+    }
+  }
+
+  return { scenario: null, reason: 'no_event', context: {} };
+}
+
+/**
+ * 场景化 prompt：把命中的事件翻译成对 AgentAssistant 的 user-turn 指令。
+ * 共享块：当前时间 / 最近对话影子 / 心态摘要 / 场景指令 / 输出契约。
+ */
+function buildScenarioPrompt({ name, scenario, context = {}, runId, agent }) {
+  const moodBrief = moodBriefForAgent(name);
+  const moodBlock = moodBrief ? `\n当前心理状态：${moodBrief}\n` : '';
+  const digest = context.shadow?.digest;
+  const digestBlock = digest ? `\n最近你们聊到的内容（你的记忆参考，别照搬原话）：\n${digest}\n` : '';
+  const extra = [];
+  if (scenario === 'idle_nudge' && context.idleMin) extra.push(`（阿漂已经约 ${minutesAgoLabel(context.idleMin * 60000)} 没动静了）`);
+  if (scenario === 'time_node' && context.node) extra.push(`（${context.node.minutes >= 720 ? '下午' : '上午'} ${String(Math.floor(context.node.minutes / 60)).padStart(2, '0')}:${String(context.node.minutes % 60).padStart(2, '0')}，${context.node.label}时刻）`);
+  if (scenario === 'mood_shift' && context.traj) extra.push(`（你注意到他的心境轨迹${context.traj.trend ? `：${context.traj.trend}` : ''}，已在${context.traj.currentLabel || '当前相位'}停留连续 ${context.traj.residenceTurns} 帧）`);
+
+  return [
+    '你正在一次日常陪伴的间隙，想主动对阿漂说点什么。',
+    '【你的身份——极其重要】',
+    '你现在就是 I.R.I.S. 本人，用你自己的声音、性格和语气说话。不是系统巡检，不是一个工具助手，就是你。',
+    '',
+    '【输出格式——极其重要】',
+    '- 直接输出你要对他说的话。像你亲自跟他说话一样，第一人称，符合你的人设与亲密关系。',
+    '- 不要调用任何工具。不要解释自己在做什么。不要输出协议块。不要自称系统。',
+    '- 如果此刻你真心觉得不该打扰他（比如情绪不适合、没什么可说的），只回复 HEARTBEAT_OK。',
+    moodBlock,
+    digestBlock,
+    `当前时间：${new Date().toISOString()}`,
+    `运行 ID：${runId}`,
+    extra.join('\n'),
+    '',
+    '【本次的意图】',
+    SCENARIO_PROMPTS[scenario] || SCENARIO_PROMPTS.spontaneous,
+  ].filter(Boolean).join('\n');
+}
+
+/**
+ * run 内调用：把命中事件转化为最终推送。返回 { ok, status }。
+ * 复用 pushProactive（对话闭环）输出。
+ */
+function deliverProactive({ name, scenario, context = {}, runId }) {
+  return new Promise((resolve, reject) => {
+    const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
+    if (!assistant?.processToolCall) { reject(new Error('AgentAssistant service unavailable')); return; }
+    const agent = cfg.agents[name];
+    const prompt = buildScenarioPrompt({ name, scenario, context, runId, agent });
+    Promise.race([
+      assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent?.allowedTools?.join(',') || '' }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('heartbeat timeout')), cfg.maxRun * 1000)),
+    ])
+      .then(result => {
+        const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary);
+        resolve({ ok: true, text, scenario, context });
+      })
+      .catch(reject);
+  });
+}
+
+/**
  * 向前端推送 Agent 主动消息（真根 A 修复）。
  * 不再经 AgentMessage 插件（processToolCall→executePlugin 只返回结果，不触发
  * webSocketPush 广播），而是直接 WebSocketServer.broadcast 到 VCPLog 通道——
@@ -183,6 +441,33 @@ function pushToFrontend(maidName, message) {
   };
   wss.broadcast(payload, 'VCPLog');
   return true;
+}
+
+/**
+ * 推送 Agent 主动联络消息（对话闭环：request-into-topic）。
+ * 广播新类型 agent_proactive_message，携带 agentName/scenario/runId，
+ * VCPChat 主进程命中该类型后注入专用主动 topic（可回复），而非普通通知条。
+ * 降级：wss 不可用或无 VCPChat 连接时，退回 agent_active_message（通知气泡），
+ * 保证非 VCPChat 客户端/纯单测环境仍能收到提示而不丢消息。
+ */
+function pushProactive(agentName, message, opts = {}) {
+  const payload = {
+    type: 'agent_proactive_message',
+    data: {
+      agentName,
+      message,
+      scenario: opts.scenario || 'proactive',
+      ...(opts.runId ? { runId: opts.runId } : {}),
+      timestamp: new Date().toISOString(),
+    },
+  };
+  const wss = deps.pluginManager?.webSocketServer;
+  if (wss && typeof wss.broadcast === 'function') {
+    wss.broadcast(payload, 'VCPLog');
+    return true;
+  }
+  // 降级为普通主动通知（agent_active_message）
+  return pushToFrontend(agentName, message);
 }
 function listAvailableAgents() {
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
@@ -232,13 +517,15 @@ async function ensureAgent(name, options = {}) {
   return { created, agent: getStatus().agents.find(a => a.name === name) || null, available: listAvailableAgents() };
 }
 function schedule(name, delay) { if (timers.has(name)) clearTimeout(timers.get(name)); if (stopping || !cfg.enabled || !cfg.agents[name]?.enabled) return; const t = setTimeout(() => run(name, 'interval').catch(() => {}), Math.max(0, delay)); t.unref?.(); timers.set(name, t); }
+/** tick 定时器：高频事件评估，与 interval（保底巡检）解耦。命中才走 deliverProactive（重）。 */
+function scheduleTick(name, delay) { if (tickTimers.has(name)) clearTimeout(tickTimers.get(name)); if (stopping || !cfg.enabled || !cfg.agents[name]?.enabled) return; const t = setTimeout(() => run(name, 'tick').catch(() => {}), Math.max(0, delay)); t.unref?.(); tickTimers.set(name, t); }
 function scheduleNext(name, minutes) { const agent = cfg.agents[name]; if (!agent) return; const when = nextActive(agent, new Date(Date.now() + minutes * 60000)); stateFor(name).nextDueAt = when.toISOString(); saveState(name).catch(() => {}); schedule(name, Math.max(0, when.getTime() - Date.now())); }
 async function run(name, reason = 'interval', force = false, requestedRunId = null) {
   console.log(`[AgentHeartbeat] run triggered: name=${name} reason=${reason} force=${force} globalEnabled=${cfg.enabled} agentEnabled=${cfg.agents[name]?.enabled}`);
   queued.delete(name);
-  if (stopping || running.has(name)) { stateFor(name).lastStatus = 'skipped_busy'; await saveState(name); return { status: 'skipped_busy' }; }
+  if (stopping || running.has(name)) { stateFor(name).lastStatus = 'skipped_busy'; await saveState(name); if (reason === 'tick') scheduleTick(name, cfg.tickMinutes * 60000); return { status: 'skipped_busy' }; }
   const agent = cfg.agents[name]; if (!agent || !cfg.enabled || (!agent.enabled && !force)) { console.warn(`[AgentHeartbeat] run aborted: agent=${name} disabled or global off`); return { status: 'disabled' }; }
-  if (!force && !inActive(agent)) { console.log(`[AgentHeartbeat] run skipped: ${name} outside active hours (${agent.activeHours?.start}-${agent.activeHours?.end})`); scheduleNext(name, 0); return { status: 'outside_active' }; }
+  if (!force && !inActive(agent)) { console.log(`[AgentHeartbeat] run skipped: ${name} outside active hours (${agent.activeHours?.start}-${agent.activeHours?.end})`); if (reason === 'tick') scheduleTick(name, cfg.tickMinutes * 60000); else scheduleNext(name, 0); return { status: 'outside_active' }; }
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant'); if (!assistant) throw new Error('AgentAssistant service unavailable');
   const runId = requestedRunId || `hb-${Date.now()}-${hash(name).slice(0, 6)}`, started = Date.now(); running.add(name); let release;
   const state = stateFor(name); state.lastRunAt = new Date(started).toISOString();
@@ -259,45 +546,53 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
       state.consecutiveFailures = 0;
       state.lastError = null;
     } else {
-    const file = path.resolve(ROOT, agent.heartbeatFile); const root = path.resolve(ROOT, 'heartbeats'); if (!file.startsWith(root + path.sep)) throw new Error('Invalid heartbeat file path');
-    let checklist = ''; try { checklist = await fsp.readFile(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    if (isChecklistEmpty(checklist)) { state.lastStatus = 'skipped_empty'; state.lastSummary = ''; }
-    else {
-      const moodBrief = moodBriefForAgent(name);
-      const moodBlock = moodBrief ? `\n当前心理状态：${moodBrief}\n` : '';
-      const prompt = [
-        '你正在执行一次系统心跳巡检。',
-        '读取指定的心跳清单，并严格按清单检查。只能使用本次提供的工具。',
-        '',
-        '【输出格式——极其重要】',
-        '- 如需调工具查询，必须使用 VCP 标准协议块 <<<[TOOL_REQUEST]>>> ... <<<[END_TOOL_REQUEST]>>>，用「始」「末」包裹参数值。系统会执行工具并把结果回填给你，你继续推理。',
-        '- 禁止输出 <｜DSML｜...>、JSON function-call 等任何其它工具语法——它们不会被系统执行，会被原样当作最终回复。',
-        '- 工具循环结束后，如果确实有需要用户知道的事，用一句自然语言提醒（像你亲自跟主人说话），不要包含任何工具协议块。',
-        '- 如果没有需要用户知道的事，只回复 HEARTBEAT_OK。',
-        '- 不要解释心跳机制。不要调用 AgentAssistant、AgentHeartbeat 或 AgentMessage。',
-        moodBlock ? `当前心理状态：${moodBrief}` : '',
-        '',
-        '心跳清单：',
-        checklist,
-        '',
-        `最近摘要：${state.lastSummary || '[无]'}`,
-        `当前时间：${new Date().toISOString()}`,
-        `运行 ID：${runId}`,
-        `允许工具：${agent.allowedTools.join(', ') || '[无]'}`,
-      ].filter(Boolean).join('\n');
-      const result = await Promise.race([assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent.allowedTools.join(',') }), new Promise((_, reject) => setTimeout(() => reject(new Error('heartbeat timeout')), cfg.maxRun * 1000))]);
-      const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary); state.lastSummary = text;
-      if (isOkNoop(text)) state.lastStatus = 'ok_noop';
-      else if (state.lastNotificationHash === hash(text)) state.lastStatus = 'deduped';
-      else { const message = trim(text, cfg.maxNotification); try { await pushToFrontend(name, message); } catch (error) { state.pendingDelivery = { message, hash: hash(text), failedAt: new Date().toISOString() }; error.deliveryFailure = true; throw error; } state.lastNotificationHash = hash(text); state.lastNotificationAt = new Date().toISOString(); state.pendingDelivery = null; state.lastStatus = 'notified'; }
-      state.consecutiveFailures = 0; state.lastError = null;
-    }
+      // 事件驱动：评估命中哪类主动场景；未命中则静默（心跳本分就是不在不该打扰时打扰）
+      // 手动触发（force=true）强制走 spontaneous，保证立即巡检必有输出。
+      const event = evaluateEvents({ name, state, now: Date.now(), force });
+      if (!event.scenario) {
+        state.lastStatus = 'ok_noop';
+        state.lastSummary = '';
+        state.lastError = null;
+      } else {
+        const { scenario, reason, context } = event;
+        const result = await deliverProactive({ name, scenario, context, runId });
+        const text = result.text;
+        state.lastSummary = text;
+        if (isOkNoop(text)) {
+          state.lastStatus = 'ok_noop';
+          state.lastError = null;
+        } else if (state.lastNotificationHash === hash(text)) {
+          state.lastStatus = 'deduped';
+          state.lastError = null;
+        } else {
+          const message = trim(text, cfg.maxNotification);
+          try {
+            await pushProactive(name, message, { scenario, runId });
+          } catch (error) {
+            state.pendingDelivery = { message, hash: hash(text), failedAt: new Date().toISOString() };
+            error.deliveryFailure = true;
+            throw error;
+          }
+          const now = Date.now();
+          state.lastNotificationHash = hash(text);
+          state.lastNotificationAt = new Date(now).toISOString();
+          state.lastProactiveAt = now;
+          state.lastScenarioFiredAt = { ...(state.lastScenarioFiredAt || {}), [scenario]: now };
+          const today = new Date(now).toDateString();
+          if (state.proactiveDay !== today) { state.proactiveDay = today; state.proactiveCountToday = 0; }
+          state.proactiveCountToday = (state.proactiveCountToday || 0) + 1;
+          state.pendingDelivery = null;
+          state.lastStatus = 'notified';
+          state.consecutiveFailures = 0;
+          state.lastError = null;
+        }
+      }
     }
   } catch (e) { state.lastStatus = e.code === 'ELOCKED' ? 'skipped_busy' : (e.deliveryFailure ? 'delivery_failed' : 'failed'); state.lastError = String(e.message || e).slice(0, 500); state.consecutiveFailures++; if (state.consecutiveFailures >= cfg.maxFailures) { if (cfg.agents[name]) cfg.agents[name].enabled = false; } }
-  finally { const finished = Date.now(); state.runs = [{ runId, startedAt: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), status: state.lastStatus, reason, durationMs: finished - started, summary: state.lastSummary, notificationSent: state.lastStatus === 'notified', error: state.lastError }, ...(state.runs || [])].slice(0, cfg.history); const failed = state.lastStatus === 'failed' || state.lastStatus === 'delivery_failed'; const baseMinutes = cfg.agents[name]?.intervalMinutes || cfg.interval; const delay = failed ? cfg.retry * Math.pow(2, Math.max(0, state.consecutiveFailures - 1)) : moodGatedInterval(name, baseMinutes); state.nextDueAt = new Date(Date.now() + delay * 60000).toISOString(); await saveState(name); running.delete(name); if (release) await release().catch(() => {}); if (cfg.agents[name]?.enabled) schedule(name, new Date(state.nextDueAt).getTime() - Date.now()); }
+  finally { const finished = Date.now(); state.runs = [{ runId, startedAt: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), status: state.lastStatus, reason, durationMs: finished - started, summary: state.lastSummary, notificationSent: state.lastStatus === 'notified', error: state.lastError }, ...(state.runs || [])].slice(0, cfg.history); if (reason !== 'tick') { const failed = state.lastStatus === 'failed' || state.lastStatus === 'delivery_failed'; const baseMinutes = cfg.agents[name]?.intervalMinutes || cfg.interval; const delay = failed ? cfg.retry * Math.pow(2, Math.max(0, state.consecutiveFailures - 1)) : moodGatedInterval(name, baseMinutes); state.nextDueAt = new Date(Date.now() + delay * 60000).toISOString(); } await saveState(name); running.delete(name); if (release) await release().catch(() => {}); if (cfg.agents[name]?.enabled) { if (reason === 'tick') { scheduleTick(name, cfg.tickMinutes * 60000); } else { schedule(name, new Date(state.nextDueAt).getTime() - Date.now()); scheduleTick(name, cfg.tickMinutes * 60000); } } }
   return { runId, status: state.lastStatus };
 }
-async function reloadConfig() { for (const t of timers.values()) clearTimeout(t); timers.clear(); readPluginConfig(); for (const name of Object.keys(cfg.agents)) { await loadState(name); const s = stateFor(name); const due = s.nextDueAt ? new Date(s.nextDueAt).getTime() : 0; schedule(name, due ? Math.max(0, due - Date.now()) : cfg.agents[name].intervalMinutes * 60000); } return getStatus(); }
+async function reloadConfig() { for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); readPluginConfig(); for (const name of Object.keys(cfg.agents)) { await loadState(name); const s = stateFor(name); const due = s.nextDueAt ? new Date(s.nextDueAt).getTime() : 0; schedule(name, due ? Math.max(0, due - Date.now()) : cfg.tickMinutes * 60000); scheduleTick(name, cfg.tickMinutes * 60000); } return getStatus(); }
 function getStatus() { return { enabled: cfg.enabled, agents: Object.keys(cfg.agents).map(name => ({ name, config: cfg.agents[name], ...stateFor(name), running: running.has(name) })) }; }
 async function initialize(config = {}, dependencies = {}) { deps = dependencies; injectedConfig = config; await reloadConfig();
   // 诊断日志：让初始化结果可见（此前静默，导致无法判断心跳是否挂载）
@@ -308,8 +603,8 @@ async function initialize(config = {}, dependencies = {}) { deps = dependencies;
   console.log(`[AgentHeartbeat] initialized: globalEnabled=${cfg.enabled}, agents=[${agentSummary.join('; ')}]`);
   if (!cfg.enabled) console.warn('[AgentHeartbeat] ⚠️ 全局开关未启用（HEARTBEAT_ENABLED 非 true）——定时器不会挂载，心跳永不执行。');
 }
-async function shutdown() { stopping = true; for (const t of timers.values()) clearTimeout(t); timers.clear(); while (running.size) await new Promise(r => setTimeout(r, 50)); for (const n of states.keys()) await saveState(n); }
-async function processToolCall(args = {}) { const command = String(args.command || args.action || 'status').toLowerCase(); const name = args.agentName || args.agent_name; if (command === 'status') return getStatus(); if (command === 'reload') return reloadConfig(); if (!name || !cfg.agents[name]) throw new Error('Unknown agent'); if (command === 'trigger') return run(name, args.reason || 'manual', true); if (command === 'enable' || command === 'disable') { const config = getConfig(); config.agents[name].enabled = command === 'enable'; await atomicWrite(path.join(ROOT, 'config.json'), config); await reloadConfig(); if (command === 'enable') { stateFor(name).consecutiveFailures = 0; scheduleNext(name, cfg.agents[name].intervalMinutes); } return getStatus().agents.find(a => a.name === name); } throw new Error(`Unknown command: ${command}`); }
+async function shutdown() { stopping = true; for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); while (running.size) await new Promise(r => setTimeout(r, 50)); for (const n of states.keys()) await saveState(n); }
+async function processToolCall(args = {}) { const command = String(args.command || args.action || 'status').toLowerCase(); const name = args.agentName || args.agent_name; if (command === 'status') return getStatus(); if (command === 'reload') return reloadConfig(); if (command === 'scenario' || command === 'get_scenario') return getScenarioConfig(); if (command === 'set_scenario') return setScenarioConfig(args.patch || args.config || {}); if (!name || !cfg.agents[name]) throw new Error('Unknown agent'); if (command === 'trigger') return run(name, args.reason || 'manual', true); if (command === 'enable' || command === 'disable') { const config = getConfig(); config.agents[name].enabled = command === 'enable'; await atomicWrite(path.join(ROOT, 'config.json'), config); await reloadConfig(); if (command === 'enable') { stateFor(name).consecutiveFailures = 0; scheduleNext(name, cfg.agents[name].intervalMinutes); } return getStatus().agents.find(a => a.name === name); } throw new Error(`Unknown command: ${command}`); }
 function triggerAsync(name, reason = 'manual', force = true) { if (running.has(name) || queued.has(name)) return null; const runId = `hb-${Date.now()}-${hash(name).slice(0, 6)}`; queued.add(name); setImmediate(() => run(name, reason, force, runId).catch(() => { queued.delete(name); })); return runId; }
 function getConfig() { return { version: 1, agents: JSON.parse(JSON.stringify(cfg.agents)) }; }
 async function writeConfig(value) {
@@ -328,6 +623,89 @@ async function writeConfig(value) {
   await atomicWrite(path.join(ROOT, 'config.json'), { version: 1, agents });
   return reloadConfig();
 }
+
+/** 可通过管理端调参的事件引擎配置键（对应 config.env 的 HEARTBEAT_* 段）。 */
+const SCENARIO_ENV_KEYS = {
+  proactiveEnabled: 'HEARTBEAT_PROACTIVE_ENABLED',
+  tickMinutes: 'HEARTBEAT_TICK_MINUTES',
+  idleEnabled: 'HEARTBEAT_IDLE_ENABLED',
+  idleThreshold: 'HEARTBEAT_IDLE_THRESHOLD_MINUTES',
+  idleCooldown: 'HEARTBEAT_IDLE_COOLDOWN_MINUTES',
+  timeNodeEnabled: 'HEARTBEAT_TIMENODE_ENABLED',
+  timeNodes: 'HEARTBEAT_TIMENODES',
+  moodShiftEnabled: 'HEARTBEAT_MOODSHIFT_ENABLED',
+  moodShiftCooldown: 'HEARTBEAT_MOODSHIFT_COOLDOWN_MINUTES',
+  spontaneousEnabled: 'HEARTBEAT_SPONTANEOUS_ENABLED',
+  spontaneousInterval: 'HEARTBEAT_SPONTANEOUS_INTERVAL_MINUTES',
+  maxProactivePerDay: 'HEARTBEAT_MAX_PROACTIVE_PER_DAY',
+  minProactiveGap: 'HEARTBEAT_MIN_PROACTIVE_GAP_MINUTES',
+};
+const ENV_TO_SCENARIO = Object.fromEntries(Object.entries(SCENARIO_ENV_KEYS).map(([k, v]) => [v, k]));
+function boolFromEnv(v, fallback) { return String(v ?? '').toLowerCase() === 'true' ? true : String(v ?? '').toLowerCase() === 'false' ? false : fallback; }
+function numFromEnv(v, fallback) { const n = Number(v); return Number.isFinite(n) ? n : fallback; }
+
+/** 读取事件引擎可调配置（当前 cfg 生效值）。 */
+function getScenarioConfig() {
+  return {
+    proactiveEnabled: cfg.proactiveEnabled,
+    tickMinutes: cfg.tickMinutes,
+    idleEnabled: cfg.idleEnabled,
+    idleThreshold: cfg.idleThreshold,
+    idleCooldown: cfg.idleCooldown,
+    timeNodeEnabled: cfg.timeNodeEnabled,
+    timeNodes: cfg.timeNodes,
+    moodShiftEnabled: cfg.moodShiftEnabled,
+    moodShiftCooldown: cfg.moodShiftCooldown,
+    spontaneousEnabled: cfg.spontaneousEnabled,
+    spontaneousInterval: cfg.spontaneousInterval,
+    maxProactivePerDay: cfg.maxProactivePerDay,
+    minProactiveGap: cfg.minProactiveGap,
+  };
+}
+
+/**
+ * 更新事件引擎调参（写插件级 config.env，原子，保留注释与其他键）。
+ * @param {object} patch 形如 { proactiveEnabled: true, idleThreshold: 120, ... }
+ * @returns {Promise<object>} 生效后的 getScenarioConfig()
+ */
+async function setScenarioConfig(patch = {}) {
+  if (!patch || typeof patch !== 'object') throw new Error('Invalid scenario config patch');
+  const envFile = path.join(ROOT, 'config.env');
+  let existing = '';
+  try { existing = await fsp.readFile(envFile, 'utf8'); } catch (_) { existing = ''; }
+  const lines = existing.split(/\r?\n/);
+  const out = [];
+  const pending = new Map();
+  for (const [k, v] of Object.entries(SCENARIO_ENV_KEYS)) {
+    if (Object.prototype.hasOwnProperty.call(patch, k)) pending.set(v, patch[k]);
+  }
+  const applied = new Set();
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const idx = trimmed.indexOf('=');
+    if (!trimmed || trimmed.startsWith('#') || idx <= 0) { out.push(line); continue; }
+    const key = trimmed.slice(0, idx).trim();
+    if (pending.has(key)) {
+      const v = pending.get(key);
+      out.push(`${key}=${typeof v === 'boolean' ? String(v) : v}`);
+      applied.add(key);
+    } else {
+      out.push(line);
+    }
+  }
+  for (const [key, v] of pending) {
+    if (!applied.has(key)) out.push(`${key}=${typeof v === 'boolean' ? String(v) : v}`);
+  }
+  const tmp = `${envFile}.tmp-${process.pid}`;
+  await fsp.mkdir(path.dirname(envFile), { recursive: true });
+  await fsp.writeFile(tmp, out.join('\n') + '\n', 'utf8');
+  await fsp.rename(tmp, envFile);
+  // 把补丁同步进 injectedConfig（插件级 config.env 的注入源），reloadConfig 即读到新值；
+  // 不依赖 pluginManager 的重新加载时机。
+  for (const [k, v] of pending) injectedConfig[k] = typeof v === 'boolean' ? String(v) : v;
+  await reloadConfig();
+  return getScenarioConfig();
+}
 module.exports = {
   initialize, shutdown, processToolCall,
   triggerNow: (n, r) => run(n, r || 'manual', true), triggerAsync,
@@ -336,5 +714,7 @@ module.exports = {
   listRuns: (n, limit = 100) => (stateFor(n).runs || []).slice(0, limit),
   reloadConfig, getConfig, writeConfig,
   listAvailableAgents, ensureAgent, isValidAgentName,
-  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, setDepsForTest: d => { deps = d || {}; } }
+  pushProactive,
+  getScenarioConfig, setScenarioConfig,
+  _test: { normalizeAgent, isChecklistEmpty, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, pushProactive, evaluateEvents, buildScenarioPrompt, parseTimeNodes, minutesAgoLabel, openHerSnapshotFull, shadowFor, setDepsForTest: d => { deps = d || {}; } }
 };

@@ -688,6 +688,15 @@ const adminAuth = (req, res, next) => {
         if (publicPaths.includes(req.path)) {
             return next(); // 直接放行登录页面相关资源
         }
+        // ========== 修复：AdminPanel 静态外壳不参与防暴力计数 ==========
+        // 只有 /admin_api/* 真实接口才需要防暴力破解。此前 /AdminPanel/ 下的
+        // 前端资源也计入「无凭据访问」计数，管理员 cookie 一过期，一次页面刷新
+        // 就能攒满 100 次从而被误伤封禁。这里把非 API 前端资源整体放行，
+        // 安全面不变：数据与操作全部收在 /admin_api/* 下。
+        const isAdminApiRequest = req.path.startsWith('/admin_api');
+        if (req.path.startsWith('/AdminPanel') && !isAdminApiRequest) {
+            return next();
+        }
         // ========== 新增结束 ==========
 
         let clientIp = req.ip;

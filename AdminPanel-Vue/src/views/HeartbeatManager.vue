@@ -96,6 +96,82 @@
           </UiButton>
         </section>
 
+        <section class="scenarios">
+          <div class="scenarios-head">
+            <h3>主动场景（事件驱动）</h3>
+            <div class="scenarios-actions">
+              <UiBadge :variant="scenario.proactiveEnabled ? 'success' : 'default'">
+                {{ scenario.proactiveEnabled ? '主动已开启' : '主动已关闭' }}
+              </UiBadge>
+              <UiButton variant="outline" @click="saveScenario">
+                <span class="material-symbols-outlined">save</span>保存场景配置
+              </UiButton>
+            </div>
+          </div>
+          <p class="hint">
+            tick 每若干分钟评估一次事件源；命中场景 → I.R.I.S. 主动发一条可回复的消息。<br>
+            即时巡检（手动触发）会强制走一次场景评估，方便调参验证。
+          </p>
+          <div class="scenario-grid">
+            <label class="toggle">
+              <input type="checkbox" v-model="scenario.proactiveEnabled" />
+              <span>全局主动</span>
+            </label>
+            <label class="num">tick（分钟）
+              <UiInput v-model.number="scenario.tickMinutes" type="number" min="1" max="30" />
+            </label>
+            <label class="num">日上限
+              <UiInput v-model.number="scenario.maxProactivePerDay" type="number" min="1" max="100" />
+            </label>
+            <label class="num">最小间隔（分）
+              <UiInput v-model.number="scenario.minProactiveGap" type="number" min="5" max="1440" />
+            </label>
+          </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">schedule</span>闲置骚扰
+              <input type="checkbox" v-model="scenario.idleEnabled" /></h4>
+            <div class="scenario-sub">
+              <label class="num">闲置阈值（分）
+                <UiInput v-model.number="scenario.idleThreshold" type="number" min="5" max="1440" />
+              </label>
+              <label class="num">冷却（分）
+                <UiInput v-model.number="scenario.idleCooldown" type="number" min="5" max="1440" />
+              </label>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">wb_twilight</span>时间节点
+              <input type="checkbox" v-model="scenario.timeNodeEnabled" /></h4>
+            <div class="scenario-sub">
+              <label class="num wide">节点（HH:mm=标签, 空格分隔）
+                <UiInput v-model="scenario.timeNodes" />
+              </label>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">favorite</span>情绪关怀
+              <input type="checkbox" v-model="scenario.moodShiftEnabled" /></h4>
+            <div class="scenario-sub">
+              <label class="num">冷却（分）
+                <UiInput v-model.number="scenario.moodShiftCooldown" type="number" min="5" max="1440" />
+              </label>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">auto_awesome</span>自发小剧场
+              <input type="checkbox" v-model="scenario.spontaneousEnabled" /></h4>
+            <div class="scenario-sub">
+              <label class="num">间隔（分）
+                <UiInput v-model.number="scenario.spontaneousInterval" type="number" min="30" max="1440" />
+              </label>
+            </div>
+          </div>
+        </section>
+
         <section class="editor">
           <div>
             <h3>HEARTBEAT.md</h3>
@@ -132,8 +208,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { heartbeatApi, type AvailableAgent, type AvailableAgentsResponse, type HeartbeatAgent, type HeartbeatStatus } from '@/api'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { heartbeatApi, type AvailableAgent, type AvailableAgentsResponse, type HeartbeatAgent, type HeartbeatStatus, type ScenarioConfig } from '@/api'
 import UiAlert from '@/components/ui/UiAlert.vue'
 import UiBadge from '@/components/ui/UiBadge.vue'
 import UiButton from '@/components/ui/UiButton.vue'
@@ -148,31 +224,96 @@ const available = ref<AvailableAgentsResponse | null>(null)
 const selectedName = ref('')
 const markdown = ref('')
 const ensuring = ref('')
+// dirty 脏标记：编辑中未保存时，5s 轮询不覆盖本地副本（form/scenario/markdown 三区独立）
+const dirtyForm = ref(false)
+const dirtyScenario = ref(false)
+const dirtyMarkdown = ref(false)
+// 哨兵：服务端同步回写 form/scenario/markdown 时不触发 watch 标脏
+let syncing = false
 const form = reactive({ intervalMinutes: 30, start: '08:00', end: '23:00', tools: '' })
+const scenario = reactive<ScenarioConfig>({
+  proactiveEnabled: true,
+  tickMinutes: 5,
+  idleEnabled: true,
+  idleThreshold: 90,
+  idleCooldown: 180,
+  timeNodeEnabled: true,
+  timeNodes: '08:30=早安,12:30=午间,18:30=傍晚,23:00=深夜',
+  moodShiftEnabled: true,
+  moodShiftCooldown: 180,
+  spontaneousEnabled: true,
+  spontaneousInterval: 240,
+  maxProactivePerDay: 8,
+  minProactiveGap: 45
+})
 let timer: number | undefined
+
+// 编辑动作标脏（syncing 哨兵下不标，避免服务端回写误触）
+watch(form, () => { if (!syncing) dirtyForm.value = true }, { deep: true })
+watch(scenario, () => { if (!syncing) dirtyScenario.value = true }, { deep: true })
+watch(markdown, () => { if (!syncing) dirtyMarkdown.value = true })
 
 const selected = computed(() => status.value?.agents.find(a => a.name === selectedName.value) || null)
 const unconfigured = computed(() => (available.value?.agents || []).filter((a: AvailableAgent) => !a.configured))
 
 function sync(a: HeartbeatAgent) {
-  form.intervalMinutes = a.config.intervalMinutes
-  form.start = a.config.activeHours.start
-  form.end = a.config.activeHours.end
-  form.tools = a.config.allowedTools.join(', ')
+  syncing = true
+  try {
+    form.intervalMinutes = a.config.intervalMinutes
+    form.start = a.config.activeHours.start
+    form.end = a.config.activeHours.end
+    form.tools = a.config.allowedTools.join(', ')
+  } finally { syncing = false }
 }
 
 async function load() {
-  const [s, a] = await Promise.all([heartbeatApi.status(), heartbeatApi.available()])
+  const [s, a, sc] = await Promise.all([
+    heartbeatApi.status(),
+    heartbeatApi.available(),
+    heartbeatApi.scenarioConfig().catch(() => null)
+  ])
   status.value = s
   available.value = a
+  // 编辑中（脏）不覆盖本地副本；status/agents/runs 列表照常刷新
+  if (sc && !dirtyScenario.value) syncScenario(sc)
   if (!selectedName.value && status.value.agents[0]) await select(status.value.agents[0])
-  else if (selected.value) sync(selected.value)
+  else if (selected.value && !dirtyForm.value) sync(selected.value)
+}
+
+function syncScenario(sc: ScenarioConfig) {
+  syncing = true
+  try { Object.assign(scenario, sc) } finally { syncing = false }
+}
+
+async function saveScenario() {
+  await heartbeatApi.saveScenarioConfig({
+    proactiveEnabled: scenario.proactiveEnabled,
+    tickMinutes: scenario.tickMinutes,
+    idleEnabled: scenario.idleEnabled,
+    idleThreshold: scenario.idleThreshold,
+    idleCooldown: scenario.idleCooldown,
+    timeNodeEnabled: scenario.timeNodeEnabled,
+    timeNodes: scenario.timeNodes,
+    moodShiftEnabled: scenario.moodShiftEnabled,
+    moodShiftCooldown: scenario.moodShiftCooldown,
+    spontaneousEnabled: scenario.spontaneousEnabled,
+    spontaneousInterval: scenario.spontaneousInterval,
+    maxProactivePerDay: scenario.maxProactivePerDay,
+    minProactiveGap: scenario.minProactiveGap
+  })
+  dirtyScenario.value = false
+  showMessage('场景配置已保存并重载', 'success')
 }
 
 async function select(a: HeartbeatAgent) {
   selectedName.value = a.name
-  sync(a)
-  markdown.value = (await heartbeatApi.getFile(a.name)).content
+  syncing = true
+  try {
+    sync(a)
+    dirtyForm.value = false
+    markdown.value = (await heartbeatApi.getFile(a.name)).content
+    dirtyMarkdown.value = false
+  } finally { syncing = false }
 }
 
 async function ensure(name: string) {
@@ -219,6 +360,7 @@ async function saveConfig() {
     },
     allowedTools: form.tools.split(',').map(x => x.trim()).filter(Boolean)
   })
+  dirtyForm.value = false
   await load()
   showMessage('调度配置已保存', 'success')
 }
@@ -226,6 +368,7 @@ async function saveConfig() {
 async function saveFile() {
   if (!selected.value) return
   await heartbeatApi.saveFile(selected.value.name, markdown.value)
+  dirtyMarkdown.value = false
   showMessage('心跳清单已保存', 'success')
 }
 
@@ -264,10 +407,26 @@ h2, h3, p { margin: 0; }
 .runs { display: grid; gap: 8px; }
 .run { display: grid; grid-template-columns: minmax(170px, 240px) 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border-color); }
 .run p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.scenarios { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--border-color); border-radius: 10px; }
+.scenarios h3 { margin: 0; }
+.scenarios-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.scenarios-actions { display: flex; align-items: center; gap: 8px; }
+.scenario-grid { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)); gap: 12px; }
+.scenario-block { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid var(--border-color); }
+.scenario-block h4 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; }
+.scenario-block h4 input[type='checkbox'] { accent-color: var(--accent-bg); }
+.scenario-sub { display: grid; grid-template-columns: repeat(2, minmax(130px, 1fr)); gap: 12px; }
+.scenario-sub .wide { grid-column: 1 / -1; }
+.scenarios label { display: grid; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+.scenarios .toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-primary); }
+.scenarios .toggle input { accent-color: var(--accent-bg); }
+.scenarios .num { display: grid; gap: 4px; }
+.scenarios .num span { font-size: 12px; }
 @media (max-width: 800px) {
   .layout { grid-template-columns: 1fr; }
   .agents { border-right: 0; padding: 0; }
   .settings { grid-template-columns: 1fr; }
   .run { grid-template-columns: 1fr; }
+  .scenario-grid, .scenario-sub { grid-template-columns: 1fr; }
 }
 </style>

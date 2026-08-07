@@ -102,5 +102,18 @@ module.exports = function ({ pluginManager }) {
     try { res.json(await svc.reloadConfig()); }
     catch (e) { fail(res, e); }
   });
+  // 事件驱动场景配置（读/写插件级 config.env 的 HEARTBEAT_* 段）
+  router.get('/heartbeat/scenario-config', (req, res) => {
+    const svc = requireService(res);
+    if (!svc) return;
+    try { res.json(svc.getScenarioConfig()); }
+    catch (e) { fail(res, e); }
+  });
+  router.put('/heartbeat/scenario-config', async (req, res) => {
+    const svc = requireService(res);
+    if (!svc) return;
+    try { res.json(await svc.setScenarioConfig(req.body || {})); }
+    catch (e) { fail(res, e); }
+  });
   return router;
 };

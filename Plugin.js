@@ -906,7 +906,12 @@ class PluginManager extends EventEmitter {
 
                     const dependencies = {
                         vcpLogFunctions: this.getVCPLogFunctions(),
-                        pluginManager: this
+                        pluginManager: this,
+                        // 会话影子：服务端轻量内存缓存（最近对话尾 + 最后活跃时间）。
+                        // 由 chatCompletionHandler 每次请求同步；注入所有服务/预处理模块，
+                        // 供 AgentHeartbeat 等主动机制读取「最近在聊什么 / 多久没互动」。
+                        // 缺失时消费方（AgentHeartbeat.shadowFor）已安全降级，不阻断。
+                        conversationShadow: (() => { try { return require('./modules/conversationShadow.js'); } catch (_) { return null; } })()
                     };
 
                     // --- 注入 VectorDBManager ---
