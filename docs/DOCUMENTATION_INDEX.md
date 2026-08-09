@@ -48,6 +48,8 @@
 | 文档 | 描述 | 优先级 |
 |------|------|--------|
 | [TECHNICAL_LITE.md](./TECHNICAL_LITE.md) | README 与完整文档之间的轻量技术地图，汇总核心系统与阅读路径 | ⭐⭐ |
+| [CONTEXT.md](../CONTEXT.md) | 仓库领域上下文与术语表；架构决策索引指向 docs/adr/ | ⭐⭐⭐ |
+| [docs/adr/](./adr/README.md) | 架构决策记录（ADR）索引：0001 心跳主动契约 / 0002 工作留存机制 | ⭐⭐⭐ |
 | [CPU_TEMPERATURE_MONITOR.md](./CPU_TEMPERATURE_MONITOR.md) | Windows 家庭服务器通过 LibreHardwareMonitor 获取 CPU 温度并在面板显示 | ⭐ |
 | [FILE_INVENTORY.md](./FILE_INVENTORY.md) | 所有重要文件的职责、入口、依赖关系 | ⭐ |
 | [FEATURE_MATRIX.md](./FEATURE_MATRIX.md) | 每项功能的入口、触发条件、处理流程、配置项 | ⭐ |

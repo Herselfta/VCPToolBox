@@ -165,4 +165,4 @@ Canonical roles map 1:1 to label strings (`needs-triage`, `needs-info`, `ready-f
 
 ### Domain docs
 
-Single-context layout: root `CONTEXT.md` + `docs/adr/`. See `docs/agents/domain.md`.
+Single-context layout: root [`CONTEXT.md`](../CONTEXT.md)（领域术语表 + 决策索引）+ [`docs/adr/`](../docs/adr/)（架构决策记录，0001 心跳契约 / 0002 留存机制）. See `docs/agents/domain.md`.
