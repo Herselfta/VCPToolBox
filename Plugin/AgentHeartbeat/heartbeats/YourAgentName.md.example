@@ -1,9 +1,0 @@
-# YourAgentName 心跳清单
-
-> 将文件名与 config.json 中的键名都改成 AgentAssistant 的 chineseName（不是文件名、也不是 VCPChat 会话标题）。
-> 管理面板「Agent 心跳」页可一键从已加载的 Agent 生成配置与清单。
-
-- 检查今天是否有逾期任务
-- 检查异步 Agent 委托是否完成
-- 如果发现高优先级事项，提醒我
-- 不要重复提醒已经通知过的事项

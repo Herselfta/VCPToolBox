@@ -63,6 +63,13 @@ export interface ScenarioConfig {
   spontaneousInterval: number
   maxProactivePerDay: number
   minProactiveGap: number
+  // 批7：回复闭环 / 正向情绪 / 长期记忆
+  replyFollowUpEnabled: boolean
+  replyFollowUpMinutes: number
+  replyFollowUpCooldown: number
+  moodBrightEnabled: boolean
+  memoryFolder: string
+  memoryBudgetMs: number
 }
 
 const quiet: RequestUiOptions = { showLoader: false }
@@ -92,14 +99,6 @@ export const heartbeatApi = {
       url: `/admin_api/heartbeat/agents/${encodeURIComponent(name)}/config`,
       method: 'PUT',
       body: config
-    }),
-  getFile: (name: string) =>
-    requestWithUi<{ content: string }>({ url: `/admin_api/heartbeat/agents/${encodeURIComponent(name)}/file` }, quiet),
-  saveFile: (name: string, content: string) =>
-    requestWithUi<{ success: boolean }>({
-      url: `/admin_api/heartbeat/agents/${encodeURIComponent(name)}/file`,
-      method: 'PUT',
-      body: { content }
     }),
   reload: () => requestWithUi<HeartbeatStatus>({ url: '/admin_api/heartbeat/reload', method: 'POST' }),
   scenarioConfig: (ui = quiet) =>

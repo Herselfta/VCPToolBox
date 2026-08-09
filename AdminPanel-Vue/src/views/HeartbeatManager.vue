@@ -162,6 +162,28 @@
           </div>
 
           <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">emoji_events</span>正向分享
+              <input type="checkbox" v-model="scenario.moodBrightEnabled" /></h4>
+            <div class="scenario-sub">
+              <p class="hint">心境转明亮高涨时主动凑趣/分享（与情绪关怀共享冷却）</p>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">reply</span>回复跟进
+              <input type="checkbox" v-model="scenario.replyFollowUpEnabled" /></h4>
+            <div class="scenario-sub">
+              <label class="num">安静窗口（分）
+                <UiInput v-model.number="scenario.replyFollowUpMinutes" type="number" min="1" max="720" />
+              </label>
+              <label class="num">冷却（分）
+                <UiInput v-model.number="scenario.replyFollowUpCooldown" type="number" min="5" max="1440" />
+              </label>
+              <p class="hint">用户回应主动话题后又安静下来 → 接住话头轻跟进一次</p>
+            </div>
+          </div>
+
+          <div class="scenario-block">
             <h4><span class="material-symbols-outlined">auto_awesome</span>自发小剧场
               <input type="checkbox" v-model="scenario.spontaneousEnabled" /></h4>
             <div class="scenario-sub">
@@ -170,16 +192,19 @@
               </label>
             </div>
           </div>
-        </section>
 
-        <section class="editor">
-          <div>
-            <h3>HEARTBEAT.md</h3>
-            <UiButton variant="outline" @click="saveFile">
-              <span class="material-symbols-outlined">save</span>保存清单
-            </UiButton>
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">psychology</span>长期记忆</h4>
+            <div class="scenario-sub">
+              <label class="num wide">记忆目录（dailynote 子目录，空=关闭）
+                <UiInput v-model="scenario.memoryFolder" placeholder="如：I.R.I.S.的记忆" />
+              </label>
+              <label class="num">检索预算（ms）
+                <UiInput v-model.number="scenario.memoryBudgetMs" type="number" min="500" max="5000" />
+              </label>
+              <p class="hint">主动消息前以最近对话做本地 BM25 记忆检索，让她"记得你"；纯本地不触第三方 API</p>
+            </div>
           </div>
-          <UiTextarea v-model="markdown" :rows="12" placeholder="- 检查需要关注的事项" />
         </section>
 
         <UiAlert v-if="selected.lastError" variant="danger">{{ selected.lastError }}</UiAlert>
@@ -216,19 +241,16 @@ import UiButton from '@/components/ui/UiButton.vue'
 import UiEmptyState from '@/components/ui/UiEmptyState.vue'
 import UiInput from '@/components/ui/UiInput.vue'
 import UiPageActions from '@/components/ui/UiPageActions.vue'
-import UiTextarea from '@/components/ui/UiTextarea.vue'
 import { showMessage } from '@/utils'
 
 const status = ref<HeartbeatStatus | null>(null)
 const available = ref<AvailableAgentsResponse | null>(null)
 const selectedName = ref('')
-const markdown = ref('')
 const ensuring = ref('')
-// dirty 脏标记：编辑中未保存时，5s 轮询不覆盖本地副本（form/scenario/markdown 三区独立）
+// dirty 脏标记：编辑中未保存时，5s 轮询不覆盖本地副本（form/scenario 两区独立）
 const dirtyForm = ref(false)
 const dirtyScenario = ref(false)
-const dirtyMarkdown = ref(false)
-// 哨兵：服务端同步回写 form/scenario/markdown 时不触发 watch 标脏
+// 哨兵：服务端同步回写 form/scenario 时不触发 watch 标脏
 let syncing = false
 const form = reactive({ intervalMinutes: 30, start: '08:00', end: '23:00', tools: '' })
 const scenario = reactive<ScenarioConfig>({
@@ -244,14 +266,19 @@ const scenario = reactive<ScenarioConfig>({
   spontaneousEnabled: true,
   spontaneousInterval: 240,
   maxProactivePerDay: 8,
-  minProactiveGap: 45
+  minProactiveGap: 45,
+  replyFollowUpEnabled: false,
+  replyFollowUpMinutes: 20,
+  replyFollowUpCooldown: 180,
+  moodBrightEnabled: false,
+  memoryFolder: '',
+  memoryBudgetMs: 2000
 })
 let timer: number | undefined
 
 // 编辑动作标脏（syncing 哨兵下不标，避免服务端回写误触）
 watch(form, () => { if (!syncing) dirtyForm.value = true }, { deep: true })
 watch(scenario, () => { if (!syncing) dirtyScenario.value = true }, { deep: true })
-watch(markdown, () => { if (!syncing) dirtyMarkdown.value = true })
 
 const selected = computed(() => status.value?.agents.find(a => a.name === selectedName.value) || null)
 const unconfigured = computed(() => (available.value?.agents || []).filter((a: AvailableAgent) => !a.configured))
@@ -299,7 +326,13 @@ async function saveScenario() {
     spontaneousEnabled: scenario.spontaneousEnabled,
     spontaneousInterval: scenario.spontaneousInterval,
     maxProactivePerDay: scenario.maxProactivePerDay,
-    minProactiveGap: scenario.minProactiveGap
+    minProactiveGap: scenario.minProactiveGap,
+    replyFollowUpEnabled: scenario.replyFollowUpEnabled,
+    replyFollowUpMinutes: scenario.replyFollowUpMinutes,
+    replyFollowUpCooldown: scenario.replyFollowUpCooldown,
+    moodBrightEnabled: scenario.moodBrightEnabled,
+    memoryFolder: scenario.memoryFolder,
+    memoryBudgetMs: scenario.memoryBudgetMs
   })
   dirtyScenario.value = false
   showMessage('场景配置已保存并重载', 'success')
@@ -311,8 +344,6 @@ async function select(a: HeartbeatAgent) {
   try {
     sync(a)
     dirtyForm.value = false
-    markdown.value = (await heartbeatApi.getFile(a.name)).content
-    dirtyMarkdown.value = false
   } finally { syncing = false }
 }
 
@@ -365,13 +396,6 @@ async function saveConfig() {
   showMessage('调度配置已保存', 'success')
 }
 
-async function saveFile() {
-  if (!selected.value) return
-  await heartbeatApi.saveFile(selected.value.name, markdown.value)
-  dirtyMarkdown.value = false
-  showMessage('心跳清单已保存', 'success')
-}
-
 function formatTime(v?: string | null) {
   return v ? new Date(v).toLocaleString() : '未安排'
 }
@@ -399,11 +423,10 @@ h2, h3, p { margin: 0; }
 .hint { padding: 10px 4px; font-size: 12px; margin: 0; }
 .workspace { min-width: 0; display: grid; gap: 18px; }
 .workspace.empty { place-items: center; min-height: 280px; }
-.toolbar, .toolbar > div, .editor > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.toolbar, .toolbar > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .settings { display: grid; grid-template-columns: repeat(3, minmax(120px, 1fr)); gap: 12px; align-items: end; }
 .settings label { display: grid; gap: 6px; }
 .settings .tools { grid-column: 1 / -1; }
-.editor { display: grid; gap: 8px; }
 .runs { display: grid; gap: 8px; }
 .run { display: grid; grid-template-columns: minmax(170px, 240px) 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border-color); }
 .run p { white-space: pre-wrap; overflow-wrap: anywhere; }

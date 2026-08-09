@@ -1104,6 +1104,19 @@ app.get('/admin_api/server/lifecycle', (req, res) => {
     });
 });
 
+// 新增（批5-D 离线补发）：客户端拉取错过的 Agent 主动消息。
+// 与 /v1/models 等同层，自动受上方 Bearer 中间件保护（VCPChat 持有同一 Key）。
+// since = 客户端已见的最大 seq（0 = 全量）；返回账本中更新的条目供客户端按 runId 去重补齐。
+app.get('/v1/heartbeat/pending', (req, res) => {
+    try {
+        const svc = pluginManager.getServiceModule?.('AgentHeartbeat');
+        if (!svc?.getPendingSince) return res.status(503).json({ error: 'AgentHeartbeat service unavailable' });
+        res.json({ ok: true, ...svc.getPendingSince(req.query.since) });
+    } catch (error) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
 // 新增：紧急停止路由
 app.post('/v1/interrupt', (req, res) => {
     const id = req.body.requestId || req.body.messageId; // 兼容 requestId 和 messageId

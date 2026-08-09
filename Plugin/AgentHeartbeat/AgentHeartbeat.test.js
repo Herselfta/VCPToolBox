@@ -1,12 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 const { _test } = require('./AgentHeartbeat');
-
-test('empty heartbeat documents are detected', () => {
-  assert.equal(_test.isChecklistEmpty(''), true);
-  assert.equal(_test.isChecklistEmpty('# HEARTBEAT\n<!-- note -->\n'), true);
-  assert.equal(_test.isChecklistEmpty('# HEARTBEAT\n- check tasks'), false);
-});
 
 test('agent config clamps intervals and blocks recursive tools', () => {
   const low = _test.normalizeAgent({ intervalMinutes: 1, allowedTools: ['AgentAssistant', 'AgentHeartbeat', 'AgentMessage', 'DailyNoteQuery'] });
@@ -35,9 +32,8 @@ test('agent names allow chineseName shapes and reject path traversal', () => {
   assert.equal(_test.isValidAgentName('..'), false);
 });
 
-test('normalizeAgent binds heartbeatFile to agent name and clamps maxNotificationsPerRun', () => {
+test('normalizeAgent clamps maxNotificationsPerRun and filters recursive tools', () => {
   const a = _test.normalizeAgent({ intervalMinutes: 30, maxNotificationsPerRun: 99, allowedTools: ['DailyNoteQuery'] }, 'I.R.I.S.');
-  assert.equal(a.heartbeatFile, 'heartbeats/I.R.I.S..md');
   assert.equal(a.maxNotificationsPerRun, 10);
   assert.deepEqual(a.allowedTools, ['DailyNoteQuery']);
 });
@@ -428,4 +424,250 @@ test('evaluateEvents forces spontaneous when force=true even with no event', () 
   assert.equal(r1.reason, 'manual_force');
   const r2 = _test.evaluateEvents({ name: 'I.R.I.S.', state: baseState(), now, override: { force: true } });
   assert.equal(r2.scenario, 'spontaneous');
+});
+
+// ---- 批5-B：spontaneous userIdle 前置（用户活跃不打扰）----
+
+test('spontaneous does not fire when user is recently active', () => {
+  const now = Date.now();
+  const r = _test.evaluateEvents({
+    name: 'I.R.I.S.', state: baseState({ lastProactiveAt: null }), now,
+    override: { shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableMoodShift: true },
+  });
+  assert.equal(r.scenario, null);
+  assert.equal(r.reason, 'no_event');
+});
+
+test('spontaneous fires when user has been idle', () => {
+  const now = Date.now();
+  const r = _test.evaluateEvents({
+    name: 'I.R.I.S.', state: baseState({ lastProactiveAt: null }), now,
+    override: { shadow: { lastActivity: now - 40 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableMoodShift: true },
+  });
+  assert.equal(r.scenario, 'spontaneous');
+});
+
+// ---- 批5-D：主动消息账本（seq 持久化 / cap / getPendingSince）----
+
+test('proactive log: global seq persists, cap trims, getPendingSince filters', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-log-'));
+  _test.setCfgForTest({ stateDir: tmpDir, proactiveLogCap: 3, agents: { 'I.R.I.S.': { enabled: true } } });
+  _test.setStateForTest('I.R.I.S.', { agentName: 'I.R.I.S.', proactiveLog: [] });
+  try {
+    _test.recordProactiveLog('I.R.I.S.', { runId: 'r1', scenario: 'spontaneous', message: 'm1' });
+    _test.recordProactiveLog('I.R.I.S.', { runId: 'r2', scenario: 'time_node', message: 'm2' });
+    _test.recordProactiveLog('I.R.I.S.', { runId: 'r3', scenario: 'idle_nudge', message: 'm3' });
+    _test.recordProactiveLog('I.R.I.S.', { runId: 'r4', scenario: 'mood_shift', message: 'm4' });
+    const st = _test.getStateForTest('I.R.I.S.');
+    assert.equal(st.proactiveLog.length, 3); // cap=3 裁掉最旧
+    assert.deepEqual(st.proactiveLog.map(e => e.runId), ['r2', 'r3', 'r4']);
+    // 全局 seq 单调递增且落盘
+    const seqState = JSON.parse(fs.readFileSync(path.join(tmpDir, 'proactive-seq.json'), 'utf8'));
+    assert.equal(seqState.seq, 4);
+    // 全量拉取
+    const all = _test.getPendingSince(0);
+    assert.equal(all.entries.length, 3);
+    assert.equal(all.latestSeq, 4);
+    assert.deepEqual(all.entries.map(e => e.seq), [2, 3, 4]);
+    // 差集拉取
+    const since2 = _test.getPendingSince(2);
+    assert.deepEqual(since2.entries.map(e => e.runId), ['r3', 'r4']);
+    // 条目形状完整（客户端补齐所需字段）
+    const entry = since2.entries[0];
+    assert.ok(entry.agentName && entry.scenario && entry.message && entry.timestamp);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    _test.setCfgForTest({ agents: {} });
+  }
+});
+
+// ---- 批7-A：回复闭环（onProactiveReply + reply_followup 场景）----
+
+test('onProactiveReply records reply thread with sourceRunId', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-reply-'));
+  _test.setCfgForTest({ stateDir: tmpDir, agents: { 'I.R.I.S.': { enabled: true } } });
+  _test.setStateForTest('I.R.I.S.', { agentName: 'I.R.I.S.', proactiveLog: [{ runId: 'hb-src-1', seq: 1, message: '想你了' }] });
+  try {
+    _test.onProactiveReply({ agentName: 'I.R.I.S.', topicId: 'topic_x', requestId: 'req-1' });
+    const st = _test.getStateForTest('I.R.I.S.');
+    const th = st.replyThreads['I.R.I.S.'];
+    assert.ok(th, 'reply thread must exist');
+    assert.equal(typeof th.repliedAt, 'number');
+    assert.equal(th.followUpSent, false);
+    assert.equal(th.sourceRunId, 'hb-src-1');
+    assert.equal(th.topicId, 'topic_x');
+    // 非法 agent 名静默忽略
+    _test.onProactiveReply({ agentName: '../bad' });
+    assert.equal(_test.getStateForTest('I.R.I.S.').replyThreads['../bad'], undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    _test.setCfgForTest({ agents: {} });
+  }
+});
+
+test('reply_followup fires when user replied then went quiet', () => {
+  const now = Date.now();
+  _test.setCfgForTest({ replyFollowUpEnabled: true, replyFollowUpMinutes: 20 });
+  try {
+    const state = baseState({
+      replyThreads: { 'I.R.I.S.': { repliedAt: now - 30 * 60000, followUpSent: false, sourceRunId: 'hb-1' } },
+    });
+    const r = _test.evaluateEvents({
+      name: 'I.R.I.S.', state, now,
+      override: { mood: null, shadow: { lastActivity: now - 35 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
+    });
+    assert.equal(r.scenario, 'reply_followup');
+  } finally {
+    _test.setCfgForTest({ replyFollowUpEnabled: false });
+  }
+});
+
+test('reply_followup respects single-shot lock, due window, and post-reply activity', () => {
+  const now = Date.now();
+  _test.setCfgForTest({ replyFollowUpEnabled: true, replyFollowUpMinutes: 20 });
+  const base = { mood: null, shadow: { lastActivity: null, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true };
+  try {
+    // followUpSent 已锁定 → 不重复跟进
+    const sent = _test.evaluateEvents({
+      name: 'I.R.I.S.',
+      state: baseState({ replyThreads: { 'I.R.I.S.': { repliedAt: now - 30 * 60000, followUpSent: true } } }),
+      now, override: base,
+    });
+    assert.equal(sent.scenario, null);
+    // 距回复仅 10 分钟（< 20min 窗口）→ 未到期
+    const early = _test.evaluateEvents({
+      name: 'I.R.I.S.',
+      state: baseState({ replyThreads: { 'I.R.I.S.': { repliedAt: now - 10 * 60000, followUpSent: false } } }),
+      now, override: base,
+    });
+    assert.equal(early.scenario, null);
+    // 回复后用户又活跃了（lastActivity > repliedAt）→ 不打扰
+    const active = _test.evaluateEvents({
+      name: 'I.R.I.S.',
+      state: baseState({ replyThreads: { 'I.R.I.S.': { repliedAt: now - 30 * 60000, followUpSent: false } } }),
+      now, override: { ...base, shadow: { lastActivity: now - 5 * 60000, digest: '' } },
+    });
+    assert.equal(active.scenario, null);
+  } finally {
+    _test.setCfgForTest({ replyFollowUpEnabled: false });
+  }
+});
+
+test('buildScenarioPrompt gives reply_followup thread context', () => {
+  const prompt = _test.buildScenarioPrompt({
+    name: 'I.R.I.S.', scenario: 'reply_followup',
+    context: { shadow: { digest: '用户: 在的，刚忙完\nI.R.I.S.: 辛苦啦' }, thread: { repliedAt: Date.now() - 25 * 60000, sourceRunId: 'hb-9' } },
+    runId: 'hb-rf', agent: null,
+  });
+  assert.ok(prompt.includes('接住那个话头'));
+  assert.ok(prompt.includes('hb-9'));
+  assert.ok(prompt.includes('接着那个话头走'));
+});
+
+// ---- 批7-C：情绪双向（mood_bright + 共享冷却）----
+
+function brightMoodState(overrides = {}) {
+  return {
+    lastObservedAt: new Date().toISOString(),
+    moodTrajectorySummary: { trend: '平静→明亮跃动', momentum: 0.15, currentLabel: '明亮跃动', residenceTurns: 1 },
+    mood: { positive: 0.62, negative: 0.1, arousal: 0.6, label: '明亮跃动' },
+    ...overrides,
+  };
+}
+
+test('mood_bright fires on bright trend when enabled', () => {
+  _test.setCfgForTest({ moodBrightEnabled: true });
+  try {
+    const now = Date.now();
+    const r = _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
+    });
+    assert.equal(r.scenario, 'mood_bright');
+    assert.ok(r.reason.startsWith('bright_'));
+  } finally {
+    _test.setCfgForTest({ moodBrightEnabled: false });
+  }
+});
+
+test('mood_bright disabled by default (no fire)', () => {
+  const now = Date.now();
+  const r = _test.evaluateEvents({
+    name: 'I.R.I.S.', state: baseState(), now,
+    override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
+  });
+  assert.equal(r.scenario, null);
+});
+
+test('mood_bright shares cooldown pool with mood_shift', () => {
+  _test.setCfgForTest({ moodBrightEnabled: true });
+  try {
+    const now = Date.now();
+    // 30min 前刚发过 mood_shift（冷却 180min）→ mood_bright 被共享冷却拦下
+    const blocked = _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState({ lastScenarioFiredAt: { mood_shift: now - 30 * 60000 } }), now,
+      override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
+    });
+    assert.equal(blocked.scenario, null);
+    // 冷却已过（200min 前）→ 放行
+    const allowed = _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState({ lastScenarioFiredAt: { mood_shift: now - 200 * 60000 } }), now,
+      override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
+    });
+    assert.equal(allowed.scenario, 'mood_bright');
+  } finally {
+    _test.setCfgForTest({ moodBrightEnabled: false });
+  }
+});
+
+// ---- 批7-B：长期记忆（fetchMemoryBlock，本地 BM25，零第三方 API）----
+
+test('fetchMemoryBlock injects local BM25 memory content', async () => {
+  let capturedArgs = null;
+  _test.setCfgForTest({ memoryFolder: 'I.R.I.S.的记忆', memoryBudgetMs: 2000 });
+  _test.setDepsForTest({
+    pluginManager: {
+      getServiceModule: (name) => name === 'DailyNoteSearcher'
+        ? { processToolCall: async (args) => { capturedArgs = args; return { status: 'success', result: { content: '阿漂喜欢深夜写代码，咖啡不加糖。' } }; } }
+        : null,
+    },
+  });
+  try {
+    const block = await _test.fetchMemoryBlock('I.R.I.S.', { digest: '用户: 最近总熬夜\nI.R.I.S.: 早点睡嘛' });
+    assert.ok(block.includes('你记得的相关事情'));
+    assert.ok(block.includes('咖啡不加糖'));
+    assert.equal(capturedArgs.mode, 'bm25');
+    assert.equal(capturedArgs.folder, 'I.R.I.S.的记忆');
+    assert.equal(capturedArgs.query, '最近总熬夜');
+  } finally {
+    _test.setCfgForTest({ memoryFolder: '' });
+    _test.setDepsForTest({});
+  }
+});
+
+test('fetchMemoryBlock degrades silently: disabled folder / timeout / error', async () => {
+  // 未配置 folder → 空串
+  _test.setCfgForTest({ memoryFolder: '', memoryBudgetMs: 2000 });
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => ({ processToolCall: async () => ({ status: 'success', result: { content: 'x' } }) }) } });
+  assert.equal(await _test.fetchMemoryBlock('I.R.I.S.', { digest: '用户: hi' }), '');
+  // 超时 → 空串（300ms 预算 vs 永不 resolve）
+  _test.setCfgForTest({ memoryFolder: 'I.R.I.S.的记忆', memoryBudgetMs: 300 });
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => ({ processToolCall: () => new Promise(() => {}) }) } });
+  assert.equal(await _test.fetchMemoryBlock('I.R.I.S.', { digest: '用户: hi' }), '');
+  // 抛错 → 空串
+  _test.setDepsForTest({ pluginManager: { getServiceModule: () => ({ processToolCall: async () => { throw new Error('service down'); } }) } });
+  assert.equal(await _test.fetchMemoryBlock('I.R.I.S.', { digest: '用户: hi' }), '');
+  _test.setCfgForTest({ memoryFolder: '' });
+  _test.setDepsForTest({});
+});
+
+test('buildScenarioPrompt embeds memory block when provided', () => {
+  const prompt = _test.buildScenarioPrompt({
+    name: 'I.R.I.S.', scenario: 'time_node',
+    context: { shadow: { digest: '' }, node: { minutes: 510, label: '早安' } },
+    runId: 'hb-mem', agent: null,
+    memoryBlock: '\n你记得的相关事情（来自你自己的记忆笔记，自然融进语气，别照搬、别说“我查到”）：\n阿漂在做一个叫 VCP 的项目\n',
+  });
+  assert.ok(prompt.includes('你记得的相关事情'));
+  assert.ok(prompt.includes('VCP 的项目'));
 });

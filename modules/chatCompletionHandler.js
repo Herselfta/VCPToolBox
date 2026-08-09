@@ -746,6 +746,19 @@ class ChatCompletionHandler {
     } catch (shadowError) {
       console.error('[ConversationShadow] sync failed (non-fatal):', shadowError.message);
     }
+    // 批7-A 回复闭环：该请求来自主动话题（悄悄话）时，通知 AgentHeartbeat 记录回复线程，
+    // 供 reply_followup 场景在用户此后安静下来时轻跟进。守卫式调用，非致命。
+    try {
+      const rc = (vcpchatExtensions && typeof vcpchatExtensions.requestContext === 'object')
+        ? vcpchatExtensions.requestContext : (vcpchatExtensions || {});
+      if (rc && rc.isProactiveTopic === true && typeof rc.agentName === 'string' && rc.agentName) {
+        pluginManager.getServiceModule?.('AgentHeartbeat')?.onProactiveReply?.({
+          agentName: rc.agentName, topicId: rc.topicId || null, requestId: id || null,
+        });
+      }
+    } catch (hookError) {
+      console.error('[AgentHeartbeat] onProactiveReply hook failed (non-fatal):', hookError.message);
+    }
     const isOriginalRequestStreaming = originalBody.stream === true;
     const responseCacheKey = this.responseReplayCache.buildKey(clientIp, id);
 

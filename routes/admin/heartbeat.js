@@ -1,10 +1,7 @@
 const express = require('express');
-const fs = require('fs').promises;
-const path = require('path');
 
 module.exports = function ({ pluginManager }) {
   const router = express.Router();
-  const root = path.resolve(__dirname, '..', '..', 'Plugin', 'AgentHeartbeat', 'heartbeats');
   const service = () => pluginManager?.getServiceModule('AgentHeartbeat');
   const fail = (res, e) => res.status(e.status || 500).json({ error: e.message || String(e) });
   const isValidName = name => service()?.isValidAgentName?.(name)
@@ -21,12 +18,6 @@ module.exports = function ({ pluginManager }) {
     if (!svc) return null;
     if (requireConfigured && !svc.getAgentStatus(name)) { res.status(404).json({ error: 'Agent not configured' }); return null; }
     return { name, svc };
-  };
-  const heartbeatPath = name => {
-    if (!isValidName(name)) throw Object.assign(new Error('Invalid agent name'), { status: 400 });
-    const file = path.resolve(root, `${name}.md`);
-    if (!file.startsWith(root + path.sep)) throw Object.assign(new Error('Invalid path'), { status: 400 });
-    return file;
   };
 
   router.get('/heartbeat/status', (req, res) => {
@@ -73,28 +64,9 @@ module.exports = function ({ pluginManager }) {
     if (!x) return;
     try {
       const config = x.svc.getConfig();
-      config.agents[x.name] = { ...config.agents[x.name], ...(req.body || {}), heartbeatFile: `heartbeats/${x.name}.md` };
+      config.agents[x.name] = { ...config.agents[x.name], ...(req.body || {}) };
       res.json(await x.svc.writeConfig(config));
     } catch (e) { e.status = 400; fail(res, e); }
-  });
-  router.get('/heartbeat/agents/:agent/file', async (req, res) => {
-    const x = named(req, res);
-    if (!x) return;
-    try { res.json({ content: await fs.readFile(heartbeatPath(x.name), 'utf8') }); }
-    catch (e) { if (e.code === 'ENOENT') return res.json({ content: '' }); fail(res, e); }
-  });
-  router.put('/heartbeat/agents/:agent/file', async (req, res) => {
-    const x = named(req, res);
-    if (!x) return;
-    try {
-      const content = String(req.body?.content ?? '');
-      if (Buffer.byteLength(content) > 256 * 1024) return res.status(413).json({ error: 'File too large' });
-      await fs.mkdir(root, { recursive: true });
-      const file = heartbeatPath(x.name), tmp = `${file}.tmp-${process.pid}`;
-      await fs.writeFile(tmp, content, 'utf8');
-      await fs.rename(tmp, file);
-      res.json({ success: true });
-    } catch (e) { fail(res, e); }
   });
   router.post('/heartbeat/reload', async (req, res) => {
     const svc = requireService(res);

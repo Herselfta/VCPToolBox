@@ -1,17 +1,17 @@
 # AgentHeartbeat
 
-周期性唤醒已配置的 Agent 执行 Markdown 巡检清单。插件默认关闭，不会自动消耗模型额度。
+周期唤醒已配置的 Agent 进行事件驱动的主动联络：在闲置、时间节点、心态变化、自发想念等场景下主动对用户说一句话，无事静默。插件默认关闭，不会自动消耗模型额度。
 
 ## 快速开始
 
 1. 将 `config.env.example` 复制为 `config.env`，设置 `HEARTBEAT_ENABLED=true`。
 2. 在管理面板打开 **Agent 心跳** 页面，从「可添加」列表一键启用目标 Agent（推荐）。
-3. 或手动：将 `config.json.example` 复制为 `config.json`，把 `YourAgentName` 换成真实名称；将 `heartbeats/YourAgentName.md.example` 复制为 `heartbeats/<名称>.md`。
-4. 编辑清单、调整间隔/活跃时段/工具白名单，或手动触发巡检。
+3. 或手动：将 `config.json.example` 复制为 `config.json`，把 `YourAgentName` 换成真实名称。
+4. 调整间隔/活跃时段/工具白名单，或手动触发巡检；在场景配置区调参控制主动联络的触发条件与频率。
 
 ## Agent 名称必须一致
 
-心跳配置的 **键名**、清单文件名 `heartbeats/<名称>.md`、以及运行时 `agent_name` / `Maid` **必须等于** AgentAssistant 注册的 `chineseName`。
+心跳配置的 **键名** 与运行时 `agent_name` / `Maid` **必须等于** AgentAssistant 注册的 `chineseName`。
 
 | 来源 | 是否可用作心跳名 |
 | --- | --- |
@@ -27,7 +27,7 @@
 
 - 每轮使用独立的 `temporary_contact` AgentAssistant 会话，`session_id` 固定为 `heartbeat:<名称>`，不污染主对话历史。
 - 仅注入该 Agent 显式配置的工具白名单；`AgentAssistant`、`AgentHeartbeat`、`AgentMessage` 永远不会注入模型。
-- 模型若只回复 `HEARTBEAT_OK`（可被 Markdown 包裹），保持静默；有事项则经 `AgentMessage` 推送，并按内容哈希去重。
+- 模型若只回复 `HEARTBEAT_OK`（可被 Markdown 包裹），保持静默；命中场景产出的主动消息经 WebSocketServer 广播直达 VCPLog（`agent_proactive_message`），并按内容哈希去重；无 WebSocket 时降级为普通通知气泡。
 - 通知投递失败会写入 `pendingDelivery`，下轮优先重投。
 - 连续失败达到上限后自动暂停该 Agent 的调度。
 

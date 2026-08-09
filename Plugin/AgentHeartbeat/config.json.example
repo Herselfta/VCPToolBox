@@ -3,7 +3,6 @@
   "agents": {
     "YourAgentName": {
       "enabled": false,
-      "heartbeatFile": "heartbeats/YourAgentName.md",
       "intervalMinutes": 30,
       "activeHours": { "start": "08:00", "end": "23:00", "timezone": "Asia/Shanghai" },
       "allowedTools": ["TimedTaskQuery", "DailyNoteSearcher", "ChromeBridge"],

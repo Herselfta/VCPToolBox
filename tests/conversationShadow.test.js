@@ -1,5 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+
+// 持久化测试用独立 tmp 文件（必须在 require 前设置；模块按调用时读 ENV）
+process.env.CONVERSATION_SHADOW_FILE = path.join(os.tmpdir(), `conversation-shadow-test-${process.pid}.json`);
+try { fs.unlinkSync(process.env.CONVERSATION_SHADOW_FILE); } catch (_) {}
 
 const conversationShadow = require('../modules/conversationShadow.js');
 
@@ -173,4 +180,97 @@ test('clearAll resets state', () => {
   assert.equal(conversationShadow.getSnapshot('A'), null);
   assert.equal(conversationShadow.getLastActivity('A'), null);
   assert.equal(conversationShadow.getDigest('A'), '');
+});
+
+// ---- 2026-08-08 批5-A：vcpchatExtensions 嵌套 requestContext 形状（P0 回归）----
+
+test('syncFromRequest accepts nested requestContext shape (VCPChat actual)', () => {
+  fresh();
+  const ok = conversationShadow.syncFromRequest(
+    {
+      schemaVersion: 1,
+      messageMetadataMode: 'hash_only',
+      requestContext: {
+        requestId: 'r1',
+        agentId: 'agent-uuid',
+        agentName: 'I.R.I.S.',
+        topicId: 'topic_1',
+        ownerType: 'agent',
+        isGroupMessage: false
+      }
+    },
+    [msg('user', '你好'), msg('assistant', '嗯哼~')]
+  );
+  assert.equal(ok, true);
+  const snap = conversationShadow.getSnapshot('I.R.I.S.');
+  assert.ok(snap, 'nested shape must produce a snapshot (P0: previously returned null)');
+  assert.equal(snap.agentId, 'agent-uuid');
+  assert.equal(snap.topicId, 'topic_1');
+  assert.equal(snap.isProactiveTopic, false);
+  assert.equal(snap.turns.length, 2);
+});
+
+test('syncFromRequest carries isProactiveTopic from requestContext', () => {
+  fresh();
+  conversationShadow.syncFromRequest(
+    { requestContext: { agentName: 'I.R.I.S.', topicId: 't', isProactiveTopic: true } },
+    [msg('user', 'hi')]
+  );
+  const snap = conversationShadow.getSnapshot('I.R.I.S.');
+  assert.equal(snap.isProactiveTopic, true);
+});
+
+test('syncFromRequest falls back to top-level when requestContext missing', () => {
+  fresh();
+  const ok = conversationShadow.syncFromRequest(
+    { agentName: 'A', topicId: 't2', agentId: 'a2' },
+    [msg('user', 'x')]
+  );
+  assert.equal(ok, true);
+  const snap = conversationShadow.getSnapshot('A');
+  assert.equal(snap.topicId, 't2');
+  assert.equal(snap.agentId, 'a2');
+});
+
+test('syncFromRequest returns false when nested ctx lacks agentName', () => {
+  fresh();
+  const ok = conversationShadow.syncFromRequest(
+    { requestContext: { topicId: 't' } },
+    [msg('user', 'x')]
+  );
+  assert.equal(ok, false);
+});
+
+// ---- 2026-08-08 批5-C：持久化往返 ----
+
+test('persistence round-trip: saveNow + reload across restart', async () => {
+  fresh();
+  conversationShadow.syncFromRequest({ agentName: 'I.R.I.S.', topicId: 'pt' }, [msg('user', 'remember me')]);
+  const wrote = await conversationShadow.saveNow();
+  assert.equal(wrote, true);
+  const raw = JSON.parse(fs.readFileSync(process.env.CONVERSATION_SHADOW_FILE, 'utf8'));
+  assert.equal(raw.version, 1);
+  assert.ok(raw.shadows['I.R.I.S.']);
+  assert.equal(raw.shadows['I.R.I.S.'].topicId, 'pt');
+
+  // 模拟重启：清空内存 + 重置加载标志 → 下次访问应从磁盘恢复
+  // （clearAll 的防抖落盘在测试窗口内不会触发，磁盘保留上面的快照）
+  conversationShadow.clearAll();
+  conversationShadow._test.resetDiskLoadedForTest();
+  const restored = conversationShadow.getLastActivity('I.R.I.S.');
+  assert.equal(typeof restored, 'number', 'lastActivity must survive restart via disk');
+  const snap = conversationShadow.getSnapshot('I.R.I.S.');
+  assert.equal(snap.topicId, 'pt');
+});
+
+test('corrupt persistence file is quarantined and rebuilt', async () => {
+  fresh();
+  fs.writeFileSync(process.env.CONVERSATION_SHADOW_FILE, '{not-json', 'utf8');
+  conversationShadow._test.resetDiskLoadedForTest();
+  conversationShadow.clearAll();
+  // 访问触发 ensureLoaded：损坏文件应被重命名 .corrupt.* 且不抛错
+  assert.equal(conversationShadow.getLastActivity('nobody'), null);
+  const dir = path.dirname(process.env.CONVERSATION_SHADOW_FILE);
+  const corrupt = fs.readdirSync(dir).filter(f => f.includes('conversation-shadow-test') && f.includes('.corrupt.'));
+  assert.ok(corrupt.length >= 1, 'corrupt file should be quarantined');
 });
