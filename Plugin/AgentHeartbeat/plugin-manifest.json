@@ -18,6 +18,7 @@
     "HEARTBEAT_MAX_NOTIFICATION_CHARS": { "type": "number", "default": 1200 },
     "HEARTBEAT_RETRY_MINUTES": { "type": "number", "default": 5 },
     "HEARTBEAT_MAX_CONSECUTIVE_FAILURES": { "type": "number", "default": 3 },
+    "HEARTBEAT_BREAKER_COOLDOWN_MINUTES": { "type": "number", "default": 5 },
     "HEARTBEAT_RUN_HISTORY_LIMIT": { "type": "number", "default": 100 },
     "HEARTBEAT_STATE_DIR": { "type": "string", "default": "./state" },
     "HEARTBEAT_PROACTIVE_ENABLED": { "type": "boolean", "default": true },

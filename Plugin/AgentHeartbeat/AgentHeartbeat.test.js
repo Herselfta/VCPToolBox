@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { _test } = require('./AgentHeartbeat');
+const hb = require('./AgentHeartbeat');
 
 test('agent config clamps intervals and blocks recursive tools', () => {
   const low = _test.normalizeAgent({ intervalMinutes: 1, allowedTools: ['AgentAssistant', 'AgentHeartbeat', 'AgentMessage', 'DailyNoteQuery'] });
@@ -670,4 +671,237 @@ test('buildScenarioPrompt embeds memory block when provided', () => {
   });
   assert.ok(prompt.includes('你记得的相关事情'));
   assert.ok(prompt.includes('VCP 的项目'));
+});
+
+// ---- 批8：三态熔断器（closed → open → half_open 自愈）----
+
+function mockManager(opts = {}) {
+  // assistant 可抛错（模拟生成失败）或返回文本（默认 HEARTBEAT_OK 静默）
+  const assistant = opts.assistantThrow
+    ? { processToolCall: async () => { throw new Error(opts.assistantThrow === true ? 'LLM down' : opts.assistantThrow); } }
+    : { processToolCall: async () => ({ content: [{ type: 'text', text: opts.proactiveText || 'HEARTBEAT_OK' }] }) };
+  let calls = 0;
+  const pm = {
+    getServiceModule: (n) => { if (n === 'AgentAssistant') { calls++; return assistant; } return null; },
+    webSocketServer: opts.broadcastThrow
+      ? { broadcast: () => { throw new Error('client offline'); } }
+      : { broadcast: () => true },
+  };
+  return { pm, calls: () => calls };
+}
+
+function breakerTmpDir() {
+  return {
+    stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'hb-breaker-')),
+    cleanup() { fs.rmSync(this.stateDir, { recursive: true, force: true }); },
+  };
+}
+
+// 完整 state 工厂：必须带齐 run()/finally 所需的全部字段（consecutiveFailures/runs/nextDueAt...），
+// 残缺 stub 会让 finally 里的指数退避算出 NaN → RangeError，且 running 集合泄漏污染后续测试。
+function fullState(overrides = {}) {
+  return {
+    version: 2, agentName: 'I.R.I.S.', lastRunAt: null, lastStatus: 'never', lastError: null,
+    lastSummary: '', lastNotificationHash: null, lastNotificationAt: null,
+    consecutiveFailures: 0, nextDueAt: null, pendingDelivery: null, runs: [],
+    lastProactiveAt: null, lastScenarioFiredAt: {}, proactiveCountToday: 0, proactiveDay: null,
+    proactiveLog: [], breakerState: 'closed', breakerOpenedAt: null, breakerHalfOpenAt: null,
+    ...overrides,
+  };
+}
+
+// 熔断测试统一入口：先清空跨测试共享单例（防止前序测试残留的 running/残缺 state 串味），再注入干净配置与完整状态。
+function breakerSetup(tmp) {
+  _test.resetTestHarness();
+  _test.setCfgForTest({ enabled: true, stateDir: tmp.stateDir, agents: { 'I.R.I.S.': { enabled: true, intervalMinutes: 30 } } });
+  _test.setStateForTest('I.R.I.S.', fullState());
+}
+function breakerTeardown(tmp) {
+  tmp.cleanup();
+  _test.resetTestHarness();
+  _test.setCfgForTest({ agents: {} });
+  _test.setDepsForTest({});
+}
+
+test('delivery failures do NOT count toward circuit breaker (client offline ≠ fault)', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const { pm } = mockManager({ proactiveText: '阿漂，在忙吗？♡', broadcastThrow: true });
+    _test.setDepsForTest({ pluginManager: pm });
+    // 连续 5 次投递失败（客户端在线但通道断）→ 计数仍为 0、熔断仍 closed、agent 不被 disable
+    for (let i = 0; i < 5; i++) {
+      const r = await _test.run('I.R.I.S.', 'manual', true);
+      assert.equal(r.status, 'delivery_failed', `run#${i} should be delivery_failed`);
+    }
+    const st = _test.getStateForTest('I.R.I.S.');
+    assert.equal(st.consecutiveFailures, 0, 'delivery failures must not increment the counter');
+    assert.equal(st.breakerState, 'closed', 'delivery failures must not trip the breaker');
+    assert.equal(hb.getStatus().agents.find(a => a.name === 'I.R.I.S.').config.enabled, true);
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('repeated real failures open the breaker but keep agent enabled', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const { pm } = mockManager({ assistantThrow: true });
+    _test.setDepsForTest({ pluginManager: pm });
+    for (let i = 0; i < 3; i++) {
+      await _test.run('I.R.I.S.', 'manual', true);
+    }
+    const st = _test.getStateForTest('I.R.I.S.');
+    assert.equal(st.breakerState, 'open', '3 consecutive real failures → open');
+    assert.equal(st.consecutiveFailures, 3);
+    assert.equal(hb.getStatus().agents.find(a => a.name === 'I.R.I.S.').config.enabled, true, 'breaker must NOT disable the agent anymore');
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('open breaker blocks non-force runs immediately without calling the LLM', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const { pm, calls } = mockManager({ proactiveText: 'x' });
+    _test.setDepsForTest({ pluginManager: pm });
+    _test.setStateForTest('I.R.I.S.', fullState({
+      consecutiveFailures: 3, breakerState: 'open',
+      breakerOpenedAt: new Date(Date.now() - 1 * 60000).toISOString(),
+    }));
+    for (let i = 0; i < 3; i++) {
+      const r = await _test.run('I.R.I.S.', 'tick');
+      assert.equal(r.status, 'circuit_open');
+    }
+    assert.equal(calls(), 0, 'LLM must not be called while open');
+    // tick 被拒后仍会续排下一轮探测（不断链）
+    assert.equal(_test.getStateForTest('I.R.I.S.').breakerState, 'open');
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('expired cooldown lets a half-open probe run and self-heal to closed on success', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const { pm } = mockManager({ proactiveText: 'HEARTBEAT_OK', broadcastThrow: false });
+    _test.setDepsForTest({ pluginManager: pm });
+    _test.setStateForTest('I.R.I.S.', fullState({
+      consecutiveFailures: 3, breakerState: 'open',
+      breakerOpenedAt: new Date(Date.now() - 6 * 60000).toISOString(),
+    }));
+    const r = await _test.run('I.R.I.S.', 'tick');
+    assert.notEqual(r.status, 'circuit_open', 'cooldown expired → probe must be allowed');
+    const st = _test.getStateForTest('I.R.I.S.');
+    assert.equal(st.breakerState, 'closed', 'successful half-open probe self-heals to closed');
+    assert.equal(st.consecutiveFailures, 0, 'success resets the failure counter');
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('half-open probe failure re-opens with a fresh cooldown', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const { pm } = mockManager({ assistantThrow: true });
+    _test.setDepsForTest({ pluginManager: pm });
+    const before = Date.now();
+    _test.setStateForTest('I.R.I.S.', fullState({
+      consecutiveFailures: 3, breakerState: 'half_open',
+      breakerOpenedAt: new Date(before - 6 * 60000).toISOString(), breakerHalfOpenAt: new Date(before - 6 * 60000).toISOString(),
+    }));
+    await _test.run('I.R.I.S.', 'manual', true);
+    const st = _test.getStateForTest('I.R.I.S.');
+    assert.equal(st.breakerState, 'open', 'failed half-open probe re-opens');
+    assert.ok(new Date(st.breakerOpenedAt).getTime() >= before - 1000, 'cooldown restarts with fresh timestamp');
+    assert.equal(st.breakerHalfOpenAt, null);
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('force (manual trigger) bypasses open breaker and can self-heal', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const { pm, calls } = mockManager({ proactiveText: 'HEARTBEAT_OK' });
+    _test.setDepsForTest({ pluginManager: pm });
+    _test.setStateForTest('I.R.I.S.', fullState({
+      consecutiveFailures: 3, breakerState: 'open',
+      breakerOpenedAt: new Date(Date.now() - 1 * 60000).toISOString(),
+    }));
+    const r = await _test.run('I.R.I.S.', 'manual', true);
+    assert.notEqual(r.status, 'circuit_open', 'force must bypass the open gate');
+    assert.ok(calls() >= 1, 'forced run calls the LLM even while open');
+    const st = _test.getStateForTest('I.R.I.S.');
+    assert.equal(st.breakerState, 'closed', 'forced success resets to closed');
+    assert.equal(st.consecutiveFailures, 0, 'forced success clears the failure counter');
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('breaker state persists across saveState (runtime restart keeps it open)', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const { pm } = mockManager({ assistantThrow: true });
+    _test.setDepsForTest({ pluginManager: pm });
+    for (let i = 0; i < 3; i++) await _test.run('I.R.I.S.', 'manual', true);
+    const raw = JSON.parse(fs.readFileSync(path.join(tmp.stateDir, 'I.R.I.S..json'), 'utf8'));
+    assert.equal(raw.breakerState, 'open', 'open state written to state file');
+    assert.ok(raw.breakerOpenedAt);
+    assert.equal(raw.consecutiveFailures, 3);
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('resetBreaker (enable command path) resets breaker and failure counter', () => {
+  // enable 命令走 resetBreaker(s) + saveState；这里测纯函数本体，避免 processToolCall 触碰真实 config.json / state 目录
+  const st = fullState({ consecutiveFailures: 9, breakerState: 'open', breakerOpenedAt: new Date().toISOString(), breakerHalfOpenAt: new Date().toISOString() });
+  _test.resetBreaker(st);
+  assert.equal(st.breakerState, 'closed');
+  assert.equal(st.breakerOpenedAt, null);
+  assert.equal(st.breakerHalfOpenAt, null);
+  assert.equal(st.consecutiveFailures, 0);
+});
+
+test('evaluateBreaker pure-function decisions', () => {
+  const fresh = (o) => _test.setStateForTest('I.R.I.S.', fullState(o));
+  _test.resetTestHarness();
+  _test.setCfgForTest({ breakerCooldown: 5, agents: { 'I.R.I.S.': { enabled: true } } });
+  try {
+    // closed → 放行
+    fresh({});
+    assert.equal(_test.evaluateBreaker({ name: 'I.R.I.S.', force: false }).action, 'closed');
+    // open 冷却未到期 → 拒绝且不转态
+    fresh({ breakerState: 'open', breakerOpenedAt: new Date(Date.now() - 1 * 60000).toISOString() });
+    const denied = _test.evaluateBreaker({ name: 'I.R.I.S.', force: false });
+    assert.equal(denied.allow, false);
+    assert.equal(denied.action, 'open');
+    assert.equal(_test.getStateForTest('I.R.I.S.').breakerState, 'open');
+    // open 冷却到期 → 转 half_open 放探针
+    fresh({ breakerState: 'open', breakerOpenedAt: new Date(Date.now() - 6 * 60000).toISOString() });
+    const probe = _test.evaluateBreaker({ name: 'I.R.I.S.', force: false });
+    assert.equal(probe.allow, true);
+    assert.equal(probe.action, 'half_open');
+    assert.equal(_test.getStateForTest('I.R.I.S.').breakerState, 'half_open');
+    // force 永远放行（即使 open 冷却未到期）
+    fresh({ breakerState: 'open', breakerOpenedAt: new Date().toISOString() });
+    assert.equal(_test.evaluateBreaker({ name: 'I.R.I.S.', force: true }).allow, true);
+    // stClosed 回调：half_open → closed
+    const s = _test.getStateForTest('I.R.I.S.');
+    s.breakerState = 'half_open'; s.consecutiveFailures = 4;
+    _test.evaluateBreaker({ name: 'I.R.I.S.', force: false }).stClosed();
+    assert.equal(_test.getStateForTest('I.R.I.S.').breakerState, 'closed');
+    assert.equal(_test.getStateForTest('I.R.I.S.').consecutiveFailures, 0);
+  } finally {
+    _test.resetTestHarness();
+    _test.setCfgForTest({ agents: {} });
+  }
 });

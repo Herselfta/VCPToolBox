@@ -7,7 +7,7 @@ const lockfile = require('proper-lockfile');
 const ROOT = __dirname;
 const BLOCKED_TOOLS = new Set(['AgentAssistant', 'AgentHeartbeat', 'AgentMessage']);
 const DEFAULTS = {
-  enabled: false, interval: 30, start: '08:00', end: '23:00', maxRun: 600, maxSummary: 1200, maxNotification: 1200, retry: 5, maxFailures: 3, history: 100,
+  enabled: false, interval: 30, start: '08:00', end: '23:00', maxRun: 600, maxSummary: 1200, maxNotification: 1200, retry: 5, maxFailures: 3, history: 100, breakerCooldown: 5,
   proactiveEnabled: true, tickMinutes: 5,
   idleEnabled: true, idleThreshold: 90, idleCooldown: 180,
   timeNodeEnabled: true, timeNodes: '08:30=早安,12:30=午间,18:30=傍晚,23:00=深夜',
@@ -71,7 +71,7 @@ function nextActive(agent, from = new Date()) {
   for (let i = 1; i <= 1441; i++) { d.setMinutes(d.getMinutes() + 1); if (inActive(agent, d)) return d; }
   return from;
 }
-function stateFor(name) { return states.get(name) || { version: 2, agentName: name, lastRunAt: null, lastStatus: 'never', lastError: null, lastSummary: '', lastNotificationHash: null, lastNotificationAt: null, consecutiveFailures: 0, nextDueAt: null, pendingDelivery: null, runs: [], lastProactiveAt: null, lastScenarioFiredAt: {}, proactiveCountToday: 0, proactiveDay: null, proactiveLog: [] }; }
+function stateFor(name) { return states.get(name) || { version: 2, agentName: name, lastRunAt: null, lastStatus: 'never', lastError: null, lastSummary: '', lastNotificationHash: null, lastNotificationAt: null, consecutiveFailures: 0, nextDueAt: null, pendingDelivery: null, runs: [], lastProactiveAt: null, lastScenarioFiredAt: {}, proactiveCountToday: 0, proactiveDay: null, proactiveLog: [], breakerState: 'closed', breakerOpenedAt: null, breakerHalfOpenAt: null }; }
 async function loadState(name) {
   const file = path.join(cfg.stateDir, `${name}.json`);
   try { states.set(name, { ...stateFor(name), ...JSON.parse(await fsp.readFile(file, 'utf8')) }); }
@@ -92,6 +92,7 @@ function readPluginConfig() {
     maxNotification: clamp(e('HEARTBEAT_MAX_NOTIFICATION_CHARS'), 100, 10000, 1200),
     retry: clamp(e('HEARTBEAT_RETRY_MINUTES'), 1, 1440, 5),
     maxFailures: clamp(e('HEARTBEAT_MAX_CONSECUTIVE_FAILURES'), 1, 100, 3),
+    breakerCooldown: clamp(e('HEARTBEAT_BREAKER_COOLDOWN_MINUTES'), 1, 1440, 5),
     history: clamp(e('HEARTBEAT_RUN_HISTORY_LIMIT'), 1, 1000, 100),
     stateDir: path.resolve(ROOT, e('HEARTBEAT_STATE_DIR') || 'state'),
     tickMinutes: clamp(e('HEARTBEAT_TICK_MINUTES'), 1, 30, 5),
@@ -474,10 +475,12 @@ async function deliverProactive({ name, scenario, context = {}, runId }) {
   const agent = cfg.agents[name];
   const memoryBlock = await fetchMemoryBlock(name, context.shadow);
   const prompt = buildScenarioPrompt({ name, scenario, context, runId, agent, memoryBlock });
+  // 超时定时器必须随 race 结束清除，否则每次心跳泄漏一个 600s 孤儿定时器（测试进程也因此无法退出）
+  let timeoutId;
   const result = await Promise.race([
     assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent?.allowedTools?.join(',') || '' }),
-    new Promise((_, rej) => setTimeout(() => rej(new Error('heartbeat timeout')), cfg.maxRun * 1000)),
-  ]);
+    new Promise((_, rej) => { timeoutId = setTimeout(() => rej(new Error('heartbeat timeout')), cfg.maxRun * 1000); }),
+  ]).finally(() => clearTimeout(timeoutId));
   const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary);
   return { ok: true, text, scenario, context };
 }
@@ -656,14 +659,47 @@ async function ensureAgent(name, options = {}) {
   return { created, agent: getStatus().agents.find(a => a.name === name) || null, available: listAvailableAgents() };
 }
 function schedule(name, delay) { if (timers.has(name)) clearTimeout(timers.get(name)); if (stopping || !cfg.enabled || !cfg.agents[name]?.enabled) return; const t = setTimeout(() => run(name, 'interval').catch(() => {}), Math.max(0, delay)); t.unref?.(); timers.set(name, t); }
+/** 熔断复位：三态回 closed 且清零失败计数（enable 命令手动复活 / 成功路径自愈共用）。纯函数，便于单测。 */
+function resetBreaker(s) { if (!s) return; s.breakerState = 'closed'; s.breakerOpenedAt = null; s.breakerHalfOpenAt = null; s.consecutiveFailures = 0; }
+/** 熔断判定（纯函数，便于单测）：closed 放行；open 冷却未到期→拒绝；open 已到期→转 half_open 放探针；half_open 且探针在跑→拒绝并发。force=true 永久放行。 */
+function evaluateBreaker({ name, force, cfg: overrides }) {
+  const st = stateFor(name); const stClosed = () => resetBreaker(stateFor(name));
+  if (force) return { allow: true, action: 'force', st, stClosed };
+  if (st.breakerState === 'open') {
+    const openedAt = st.breakerOpenedAt ? new Date(st.breakerOpenedAt).getTime() : 0;
+    if (Date.now() - openedAt < (overrides?.breakerCooldown ?? cfg.breakerCooldown) * 60000) return { allow: false, action: 'open', st, stClosed };
+    // 冷却到期 → 转 half_open，本次 tick 作为探针
+    st.breakerState = 'half_open'; st.breakerHalfOpenAt = new Date().toISOString();
+    return { allow: true, action: 'half_open', st, stClosed };
+  }
+  if (st.breakerState === 'half_open') {
+    if (running.has(name)) return { allow: false, action: 'half_open_busy', st, stClosed };
+    return { allow: true, action: 'half_open', st, stClosed };
+  }
+  return { allow: true, action: 'closed', st, stClosed };
+}
 /** tick 定时器：高频事件评估，与 interval（保底巡检）解耦。命中才走 deliverProactive（重）。 */
 function scheduleTick(name, delay) { if (tickTimers.has(name)) clearTimeout(tickTimers.get(name)); if (stopping || !cfg.enabled || !cfg.agents[name]?.enabled) return; const t = setTimeout(() => run(name, 'tick').catch(() => {}), Math.max(0, delay)); t.unref?.(); tickTimers.set(name, t); }
 function scheduleNext(name, minutes) { const agent = cfg.agents[name]; if (!agent) return; const when = nextActive(agent, new Date(Date.now() + minutes * 60000)); stateFor(name).nextDueAt = when.toISOString(); saveState(name).catch(() => {}); schedule(name, Math.max(0, when.getTime() - Date.now())); }
 async function run(name, reason = 'interval', force = false, requestedRunId = null) {
   console.log(`[AgentHeartbeat] run triggered: name=${name} reason=${reason} force=${force} globalEnabled=${cfg.enabled} agentEnabled=${cfg.agents[name]?.enabled}`);
   queued.delete(name);
+  // 熔断复活钩子：任何成功路径把 half_open 探针修回 closed（pendingDelivery 投递成功 / 主动消息投递成功 / ok_noop / 去重）
+  const stClosed = () => resetBreaker(stateFor(name));
   if (stopping || running.has(name)) { stateFor(name).lastStatus = 'skipped_busy'; await saveState(name); if (reason === 'tick') scheduleTick(name, cfg.tickMinutes * 60000); return { status: 'skipped_busy' }; }
-  const agent = cfg.agents[name]; if (!agent || !cfg.enabled || (!agent.enabled && !force)) { console.warn(`[AgentHeartbeat] run aborted: agent=${name} disabled or global off`); return { status: 'disabled' }; }
+  const agent = cfg.agents[name]; if (!agent || !cfg.enabled || (!agent.enabled && !force)) return { status: 'disabled' };
+  // 熔断门：open 冷却未到期 → 拒绝(circuit_open)；open 冷却到期 → 转 half_open 放行本 tick 作探针；
+  // half_open 且探针在跑 → 拒绝并发；force(手动 trigger) 永久放行（探针强化版）。
+  if (!force) {
+    const verdict = evaluateBreaker({ name, force });
+    if (!verdict.allow) {
+      const st = stateFor(name); st.lastStatus = 'circuit_open'; st.lastError = `breaker ${verdict.action}`;
+      await saveState(name);
+      if (reason === 'tick') scheduleTick(name, cfg.tickMinutes * 60000); else scheduleNext(name, cfg.retry);
+      console.log(`[AgentHeartbeat] run blocked: name=${name} circuit ${verdict.action} (cooldown until ${st.breakerOpenedAt})`);
+      return { status: 'circuit_open' };
+    }
+  }
   if (!force && !inActive(agent)) { console.log(`[AgentHeartbeat] run skipped: ${name} outside active hours (${agent.activeHours?.start}-${agent.activeHours?.end})`); if (reason === 'tick') scheduleTick(name, cfg.tickMinutes * 60000); else scheduleNext(name, 0); return { status: 'outside_active' }; }
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant'); if (!assistant) throw new Error('AgentAssistant service unavailable');
   const runId = requestedRunId || `hb-${Date.now()}-${hash(name).slice(0, 6)}`, started = Date.now(); running.add(name); let release;
@@ -686,6 +722,7 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
       state.lastStatus = 'notified';
       state.consecutiveFailures = 0;
       state.lastError = null;
+      stClosed();
     } else {
       // 事件驱动：评估命中哪类主动场景；未命中则静默（心跳本分就是不在不该打扰时打扰）
       // 手动触发（force=true）强制走 spontaneous，保证立即巡检必有输出。
@@ -694,6 +731,7 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
         state.lastStatus = 'ok_noop';
         state.lastSummary = '';
         state.lastError = null;
+        stClosed();
       } else {
         const { scenario, reason, context } = event;
         const result = await deliverProactive({ name, scenario, context, runId });
@@ -702,9 +740,11 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
         if (isOkNoop(text)) {
           state.lastStatus = 'ok_noop';
           state.lastError = null;
+          stClosed();
         } else if (state.lastNotificationHash === hash(text)) {
           state.lastStatus = 'deduped';
           state.lastError = null;
+          stClosed();
         } else {
           const message = trim(text, cfg.maxNotification);
           try {
@@ -732,11 +772,36 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
           state.lastStatus = 'notified';
           state.consecutiveFailures = 0;
           state.lastError = null;
+          stClosed();
         }
       }
     }
-  } catch (e) { state.lastStatus = e.code === 'ELOCKED' ? 'skipped_busy' : (e.deliveryFailure ? 'delivery_failed' : 'failed'); state.lastError = String(e.message || e).slice(0, 500); state.consecutiveFailures++; if (state.consecutiveFailures >= cfg.maxFailures) { if (cfg.agents[name]) cfg.agents[name].enabled = false; } }
-  finally { const finished = Date.now(); state.runs = [{ runId, startedAt: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), status: state.lastStatus, reason, durationMs: finished - started, summary: state.lastSummary, notificationSent: state.lastStatus === 'notified', error: state.lastError }, ...(state.runs || [])].slice(0, cfg.history); if (reason !== 'tick') { const failed = state.lastStatus === 'failed' || state.lastStatus === 'delivery_failed'; const baseMinutes = cfg.agents[name]?.intervalMinutes || cfg.interval; const delay = failed ? cfg.retry * Math.pow(2, Math.max(0, state.consecutiveFailures - 1)) : moodGatedInterval(name, baseMinutes); state.nextDueAt = new Date(Date.now() + delay * 60000).toISOString(); } await saveState(name); running.delete(name); if (release) await release().catch(() => {}); if (cfg.agents[name]?.enabled) { if (reason === 'tick') { scheduleTick(name, cfg.tickMinutes * 60000); } else { schedule(name, new Date(state.nextDueAt).getTime() - Date.now()); scheduleTick(name, cfg.tickMinutes * 60000); } } }
+  } catch (e) {
+    state.lastStatus = e.code === 'ELOCKED' ? 'skipped_busy' : (e.deliveryFailure ? 'delivery_failed' : 'failed'); state.lastError = String(e.message || e).slice(0, 500);
+    if (!state.breakerState) state.breakerState = 'closed';
+    if (state.breakerState === 'half_open') {
+      // 半开探针失败（投递失败也算探针失败）→ 回 open，冷却重计；失败计数保留（半开态已是 open 的上限证据）。skip_busy 是锁竞争非服务故障，不理会。
+      if (state.lastStatus !== 'skipped_busy') {
+        state.breakerState = 'open'; state.breakerOpenedAt = new Date().toISOString(); state.breakerHalfOpenAt = null;
+        console.log(`[AgentHeartbeat] half-open probe failed → OPEN: name=${name} status=${state.lastStatus}`);
+      }
+    } else if (state.lastStatus === 'failed') {
+      // closed 态：仅"生成/执行失败"递增计数；delivery_failed(客户端不在线/通道断) 与 skipped_busy 不计——外部瞬时原因不该熔断心跳
+      state.consecutiveFailures++;
+      if (state.consecutiveFailures >= cfg.maxFailures) { state.breakerState = 'open'; state.breakerOpenedAt = new Date().toISOString(); state.breakerHalfOpenAt = null; console.log(`[AgentHeartbeat] circuit breaker OPEN: name=${name} failures=${state.consecutiveFailures} err=${state.lastError}`); }
+    }
+  }
+  finally {
+    const finished = Date.now(); state.runs = [{ runId, startedAt: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), status: state.lastStatus, reason, durationMs: finished - started, summary: state.lastSummary, notificationSent: state.lastStatus === 'notified', error: state.lastError }, ...(state.runs || [])].slice(0, cfg.history); if (reason !== 'tick') { const failed = state.lastStatus === 'failed' || state.lastStatus === 'delivery_failed'; const baseMinutes = cfg.agents[name]?.intervalMinutes || cfg.interval; const delay = failed ? cfg.retry * Math.pow(2, Math.max(0, state.consecutiveFailures - 1)) : moodGatedInterval(name, baseMinutes); state.nextDueAt = new Date(Date.now() + delay * 60000).toISOString(); } await saveState(name); running.delete(name); if (release) await release().catch(() => {});
+    if (cfg.agents[name]?.enabled) {
+      if (state.breakerState === 'closed') {
+        if (reason === 'tick') { scheduleTick(name, cfg.tickMinutes * 60000); } else { schedule(name, new Date(state.nextDueAt).getTime() - Date.now()); scheduleTick(name, cfg.tickMinutes * 60000); }
+      } else {
+        // 熔断中：只保 tick 探针（冷却后由门控转 half_open 试探自愈），不排 interval、不断链装死
+        scheduleTick(name, Math.max(cfg.breakerCooldown, cfg.tickMinutes) * 60000);
+      }
+    }
+  }
   return { runId, status: state.lastStatus };
 }
 async function reloadConfig() { for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); readPluginConfig(); for (const name of Object.keys(cfg.agents)) { await loadState(name); const s = stateFor(name); const due = s.nextDueAt ? new Date(s.nextDueAt).getTime() : 0; schedule(name, due ? Math.max(0, due - Date.now()) : cfg.tickMinutes * 60000); scheduleTick(name, cfg.tickMinutes * 60000); } return getStatus(); }
@@ -745,13 +810,13 @@ async function initialize(config = {}, dependencies = {}) { deps = dependencies;
   // 诊断日志：让初始化结果可见（此前静默，导致无法判断心跳是否挂载）
   const agentSummary = Object.keys(cfg.agents).map(n => {
     const s = stateFor(n); const a = cfg.agents[n];
-    return `${n}(enabled=${a?.enabled}, interval=${a?.intervalMinutes}min, nextDue=${s.nextDueAt || 'none'})`;
+    return `${n}(enabled=${a?.enabled}, interval=${a?.intervalMinutes}min, breaker=${s.breakerState || 'closed'}, nextDue=${s.nextDueAt || 'none'})`;
   });
   console.log(`[AgentHeartbeat] initialized: globalEnabled=${cfg.enabled}, agents=[${agentSummary.join('; ')}]`);
   if (!cfg.enabled) console.warn('[AgentHeartbeat] ⚠️ 全局开关未启用（HEARTBEAT_ENABLED 非 true）——定时器不会挂载，心跳永不执行。');
 }
 async function shutdown() { stopping = true; for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); while (running.size) await new Promise(r => setTimeout(r, 50)); for (const n of states.keys()) await saveState(n); }
-async function processToolCall(args = {}) { const command = String(args.command || args.action || 'status').toLowerCase(); const name = args.agentName || args.agent_name; if (command === 'status') return getStatus(); if (command === 'reload') return reloadConfig(); if (command === 'scenario' || command === 'get_scenario') return getScenarioConfig(); if (command === 'set_scenario') return setScenarioConfig(args.patch || args.config || {}); if (!name || !cfg.agents[name]) throw new Error('Unknown agent'); if (command === 'trigger') return run(name, args.reason || 'manual', true); if (command === 'enable' || command === 'disable') { const config = getConfig(); config.agents[name].enabled = command === 'enable'; await atomicWrite(path.join(ROOT, 'config.json'), config); await reloadConfig(); if (command === 'enable') { stateFor(name).consecutiveFailures = 0; scheduleNext(name, cfg.agents[name].intervalMinutes); } return getStatus().agents.find(a => a.name === name); } throw new Error(`Unknown command: ${command}`); }
+async function processToolCall(args = {}) { const command = String(args.command || args.action || 'status').toLowerCase(); const name = args.agentName || args.agent_name; if (command === 'status') return getStatus(); if (command === 'reload') return reloadConfig(); if (command === 'scenario' || command === 'get_scenario') return getScenarioConfig(); if (command === 'set_scenario') return setScenarioConfig(args.patch || args.config || {}); if (!name || !cfg.agents[name]) throw new Error('Unknown agent'); if (command === 'trigger') return run(name, args.reason || 'manual', true); if (command === 'enable' || command === 'disable') { const config = getConfig(); config.agents[name].enabled = command === 'enable'; await atomicWrite(path.join(ROOT, 'config.json'), config); await reloadConfig(); if (command === 'enable') { const s = stateFor(name); resetBreaker(s); await saveState(name); scheduleNext(name, cfg.agents[name].intervalMinutes); } return getStatus().agents.find(a => a.name === name); } throw new Error(`Unknown command: ${command}`); }
 function triggerAsync(name, reason = 'manual', force = true) { if (running.has(name) || queued.has(name)) return null; const runId = `hb-${Date.now()}-${hash(name).slice(0, 6)}`; queued.add(name); setImmediate(() => run(name, reason, force, runId).catch(() => { queued.delete(name); })); return runId; }
 function getConfig() { return { version: 1, agents: JSON.parse(JSON.stringify(cfg.agents)) }; }
 async function writeConfig(value) {
@@ -876,5 +941,8 @@ module.exports = {
   pushProactive,
   getPendingSince, onProactiveReply,
   getScenarioConfig, setScenarioConfig,
-  _test: { normalizeAgent, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, pushProactive, evaluateEvents, buildScenarioPrompt, parseTimeNodes, minutesAgoLabel, openHerSnapshotFull, shadowFor, recordProactiveLog, getPendingSince, nextProactiveSeq, onProactiveReply, fetchMemoryBlock, setStateForTest: (name, state) => { states.set(name, state); }, getStateForTest: name => states.get(name) || null, setCfgForTest: patch => { Object.assign(cfg, patch || {}); }, setDepsForTest: d => { deps = d || {}; } }
+  _test: { normalizeAgent, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, pushProactive, evaluateEvents, buildScenarioPrompt, parseTimeNodes, minutesAgoLabel, openHerSnapshotFull, shadowFor, recordProactiveLog, getPendingSince, nextProactiveSeq, onProactiveReply, fetchMemoryBlock, evaluateBreaker, resetBreaker, run,
+    // 测试隔离床：清空跨测试共享的单例状态，避免环境污染导致 mock 断言串味
+    resetTestHarness: () => { states.clear(); running.clear(); queued.clear(); for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); stopping = false; },
+    setStateForTest: (name, state) => { states.set(name, state); }, getStateForTest: name => states.get(name) || null, setCfgForTest: patch => { Object.assign(cfg, patch || {}); }, setDepsForTest: d => { deps = d || {}; } }
 };
