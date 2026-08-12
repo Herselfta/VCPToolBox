@@ -759,6 +759,21 @@ class ChatCompletionHandler {
     } catch (hookError) {
       console.error('[AgentHeartbeat] onProactiveReply hook failed (non-fatal):', hookError.message);
     }
+    // 批6-D 悄悄话沉淀：该请求来自主动话题时，增量收集往来到缓冲，供心跳 tick flush 时提取记忆笔记。
+    try {
+      const rc = (vcpchatExtensions && typeof vcpchatExtensions.requestContext === 'object')
+        ? vcpchatExtensions.requestContext : (vcpchatExtensions || {});
+      if (rc && rc.isProactiveTopic === true && typeof rc.agentName === 'string' && rc.agentName) {
+        pluginManager.getServiceModule?.('AgentHeartbeat')?.appendWhisperTranscript?.({
+          agentName: rc.agentName,
+          topicId: rc.topicId || null,
+          messages: originalBody.messages,
+          requestId: id || null
+        });
+      }
+    } catch (whisperError) {
+      console.error('[AgentHeartbeat] appendWhisperTranscript hook failed (non-fatal):', whisperError.message);
+    }
     const isOriginalRequestStreaming = originalBody.stream === true;
     const responseCacheKey = this.responseReplayCache.buildKey(clientIp, id);
 

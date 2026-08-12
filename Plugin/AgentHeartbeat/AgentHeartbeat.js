@@ -4,6 +4,26 @@ const path = require('path');
 const crypto = require('crypto');
 const lockfile = require('proper-lockfile');
 
+// ============================================================================================
+// 悄悄话记忆召回命中率前提（批6-D）
+// --------------------------------------------------------------------------------------------
+// fetchMemoryBlock 走"语义优先 + BM25 保底"两条路径：
+//   1. 语义路径：从 RAGDiaryPlugin.getEmbeddingFromCache(sanitizedQuery) 蹭正常对话已产生的
+//      embedding 缓存（命中=零远程请求），拿到向量后用 ragPlugin.searchDiary 做 Vexus KNN。
+//   2. BM25 保底：语义 miss 时降级 DailyNoteSearcher，纯本地 Rust HTTP。
+//
+// ⚠️ 语义路径的命中率前提：只有当对话 Agent 的 system prompt 里携带 RAG 占位符
+//    （如 [[xx日记本]] / {{xx知识库}} / 《《xx日记本》》）时，RAGDiaryPlugin.processMessages
+//    才会在 :1218 占位符门之后走到 :1310 把 user 消息 embed 并存缓存 --
+//    纯悄悄话 Agent 若人格不含占位符，processMessages 在占位符门直接 return，user 消息永远不会
+//    被 embed，embedding 缓存必 miss，语义召回整条路径失效 → 必须降级 BM25（已实现 fallback）。
+//    建议：悄悄话 Agent 人格里预置一个占位符（哪怕不实际检索），以保证缓存写入。
+//
+// ⚠️ 缓存键格式陷阱：键 = sha256(JSON.stringify({ text: sanitize(text).trim() }))。
+//    写入侧 RAGDiaryPlugin 用的是 sanitizeForEmbedding(原文,'user').trim() 后的文本，
+//    所以心跳侧查缓存前必须先跑同一 sanitizeForEmbedding(...,'user').trim()，否则键不匹配必 miss。
+// ============================================================================================
+
 const ROOT = __dirname;
 const BLOCKED_TOOLS = new Set(['AgentAssistant', 'AgentHeartbeat', 'AgentMessage']);
 const DEFAULTS = {
@@ -18,6 +38,7 @@ const DEFAULTS = {
   replyFollowUpEnabled: false, replyFollowUpMinutes: 20, replyFollowUpCooldown: 180,
   moodBrightEnabled: false,
   memoryFolder: '', memoryBudgetMs: 2000,
+  whisperSedimentFolder: '', whisperFlushIdleMinutes: 60, whisperFlushMinTurns: 8, whisperMemoryBudgetMs: 3000,
 };
 /** 事件驱动的主动类型（用于限流/去重/状态标记）。 */
 const SCENARIOS = ['idle_nudge', 'time_node', 'mood_shift', 'spontaneous'];
@@ -115,6 +136,10 @@ function readPluginConfig() {
     moodBrightEnabled: bool(e('HEARTBEAT_MOODBRIGHT_ENABLED') ?? false),
     memoryFolder: String(e('HEARTBEAT_MEMORY_FOLDER') || '').trim(),
     memoryBudgetMs: clamp(e('HEARTBEAT_MEMORY_BUDGET_MS'), 500, 5000, 2000),
+    whisperSedimentFolder: String(e('HEARTBEAT_WHISPER_SEDIMENT_FOLDER') || '').trim(),
+    whisperFlushIdleMinutes: clamp(e('HEARTBEAT_WHISPER_FLUSH_IDLE_MINUTES'), 10, 1440, 60),
+    whisperFlushMinTurns: clamp(e('HEARTBEAT_WHISPER_FLUSH_MIN_TURNS'), 4, 100, 8),
+    whisperMemoryBudgetMs: clamp(e('HEARTBEAT_WHISPER_MEMORY_BUDGET_MS'), 1000, 30000, 3000),
     agents: {}
   };
   for (const [name, raw] of Object.entries(json.agents || {})) {
@@ -135,6 +160,139 @@ function normalizeAgent(raw = {}, name = '') {
 function knownAssistantNames() {
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
   return new Set((assistant?.listAgents?.() || []).map(a => a.name).filter(isValidAgentName));
+}
+
+// ============================================================================================
+// 悄悄话沉淀缓冲（批6-D）
+// ============================================================================================
+// 全局缓冲：按 (agentName, topicId) 存储悄悄话往来尾巴，供 tick flush 时提取记忆笔记。
+// 持久化到 state/whisper-buffer.json（防抖原子写，服务重启后恢复）。
+// 复用 conversationShadow 的惰性加载/原子写/防抖 scheduleSave 范式。
+/** @type {Map<string, {agentName:string, topicId:string, turns:Array<{role:string,text:string,ts:number}>, lastAppendAt:number, flushCursor:number}>} */
+const whisperBuffers = new Map();
+let whisperBufferLoaded = false;
+let whisperBufferSaveTimer = null;
+const WHISPER_BUFFER_SAVE_DEBOUNCE_MS = 2000;
+const WHISPER_BUFFER_MAX_TURNS_PER_TOPIC = 50; // 单 topic 缓冲上限（防爆内存）
+const WHISPER_BUFFER_MAX_TOPICS = 20; // 全局 topic 数上限（LRU 淘汰）
+
+function getWhisperBufferFile() {
+  return path.join(cfg.stateDir, 'whisper-buffer.json');
+}
+function ensureWhisperBufferLoaded() {
+  if (whisperBufferLoaded) return;
+  whisperBufferLoaded = true;
+  const file = getWhisperBufferFile();
+  let raw = null;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (_) { return; }
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (_) { parsed = null; }
+  if (!parsed || typeof parsed !== 'object' || !parsed.buffers || typeof parsed.buffers !== 'object') {
+    try { fs.renameSync(file, `${file}.corrupt.${Date.now()}`); } catch (_) {}
+    return;
+  }
+  for (const [key, entry] of Object.entries(parsed.buffers)) {
+    if (!entry || typeof entry !== 'object' || typeof entry.agentName !== 'string' || typeof entry.topicId !== 'string') continue;
+    if (!Array.isArray(entry.turns)) entry.turns = [];
+    whisperBuffers.set(key, {
+      agentName: entry.agentName,
+      topicId: entry.topicId,
+      turns: entry.turns,
+      lastAppendAt: typeof entry.lastAppendAt === 'number' ? entry.lastAppendAt : Date.now(),
+      flushCursor: typeof entry.flushCursor === 'number' ? entry.flushCursor : 0
+    });
+  }
+}
+function saveWhisperBufferNow() {
+  return new Promise(resolve => {
+    const file = getWhisperBufferFile();
+    const payload = {
+      version: 1,
+      savedAt: new Date().toISOString(),
+      buffers: Object.fromEntries([...whisperBuffers.entries()].map(([key, e]) => [key, {
+        agentName: e.agentName,
+        topicId: e.topicId,
+        turns: e.turns,
+        lastAppendAt: e.lastAppendAt,
+        flushCursor: e.flushCursor
+      }]))
+    };
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.mkdir(path.dirname(file), { recursive: true }, () => {
+      fs.writeFile(tmp, JSON.stringify(payload, null, 2), err => {
+        if (err) { resolve(false); return; }
+        fs.rename(tmp, file, err2 => resolve(!err2));
+      });
+    });
+  });
+}
+function scheduleWhisperBufferSave() {
+  if (whisperBufferSaveTimer) return;
+  whisperBufferSaveTimer = setTimeout(() => { whisperBufferSaveTimer = null; saveWhisperBufferNow().catch(() => {}); }, WHISPER_BUFFER_SAVE_DEBOUNCE_MS);
+  whisperBufferSaveTimer.unref?.();
+}
+function cleanupWhisperBuffer() {
+  // 上限兜底：超出 topic 数时淘汰最久未 append 的
+  if (whisperBuffers.size > WHISPER_BUFFER_MAX_TOPICS) {
+    const sorted = [...whisperBuffers.entries()].sort((a, b) => a[1].lastAppendAt - b[1].lastAppendAt);
+    const excess = whisperBuffers.size - WHISPER_BUFFER_MAX_TOPICS;
+    for (let i = 0; i < excess; i++) whisperBuffers.delete(sorted[i][0]);
+  }
+}
+/** 从单条消息提取纯文本（兼容 string 与多模态 content 数组，复用 conversationShadow 逻辑）。 */
+function extractWhisperText(message) {
+  if (!message || typeof message !== 'object') return '';
+  const content = message.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter(part => part && part.type === 'text' && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('\n');
+  }
+  return '';
+}
+/**
+ * appendWhisperTranscript：chatCompletionHandler 钩子调用，增量收集悄悄话往来到缓冲。
+ * @param {{agentName:string, topicId:string|null, messages:Array, requestId:string|null}} info
+ */
+function appendWhisperTranscript(info) {
+  if (!cfg.whisperSedimentFolder || !info || !info.agentName || !info.topicId) return;
+  if (!Array.isArray(info.messages) || info.messages.length === 0) return;
+  ensureWhisperBufferLoaded();
+  const key = `${info.agentName}:${info.topicId}`;
+  let buffer = whisperBuffers.get(key);
+  if (!buffer) {
+    buffer = { agentName: info.agentName, topicId: info.topicId, turns: [], lastAppendAt: Date.now(), flushCursor: 0 };
+    whisperBuffers.set(key, buffer);
+  }
+  // 提取增量：取 messages 中 role=user/assistant 的尾部
+  const tail = info.messages
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant'))
+    .map(m => ({ role: m.role, text: extractWhisperText(m).slice(0, 500), ts: Date.now() }))
+    .filter(t => t.text.length > 0);
+  if (tail.length === 0) return;
+  // 简单去重：若 buffer.turns 最后一条的 text+role 与 tail 第一条完全相同，则从 tail[1] 开始取增量
+  let startIdx = 0;
+  if (buffer.turns.length > 0) {
+    const lastTurn = buffer.turns[buffer.turns.length - 1];
+    if (tail[0] && lastTurn.role === tail[0].role && lastTurn.text === tail[0].text) {
+      startIdx = 1;
+    }
+  }
+  const increment = tail.slice(startIdx);
+  if (increment.length === 0) return;
+  buffer.turns.push(...increment);
+  // 单 topic 上限裁剪：保留最近 N 轮
+  if (buffer.turns.length > WHISPER_BUFFER_MAX_TURNS_PER_TOPIC) {
+    const excess = buffer.turns.length - WHISPER_BUFFER_MAX_TURNS_PER_TOPIC;
+    buffer.turns = buffer.turns.slice(excess);
+    // flushCursor 也要调整，保证不越界
+    buffer.flushCursor = Math.max(0, buffer.flushCursor - excess);
+  }
+  buffer.lastAppendAt = Date.now();
+  cleanupWhisperBuffer();
+  scheduleWhisperBufferSave();
 }
 
 /**
@@ -436,8 +594,10 @@ function buildScenarioPrompt({ name, scenario, context = {}, runId, agent, memor
 }
 
 /**
- * 长期记忆块（批7-B）：以影子最近一条 user 消息为 query，
- * 调 DailyNoteSearcher BM25 检索本地记忆文件夹（纯本地 Rust HTTP，零第三方 API）。
+ * 长期记忆块（批7-B + 批6-D）：以影子最近一条 user 消息为 query，语义优先召回，BM25 保底。
+ * - 语义路径：蹭 RAGDiaryPlugin.getEmbeddingFromCache（正常对话已 embed 缓存，命中=零 API）
+ *   → Vexus KNN（ragPlugin.searchDiary，纯本地 Rust）；命中率前提是对话人格带 RAG 占位符。
+ * - 降级 BM25：DailyNoteSearcher 检索本地记忆文件夹（纯本地 Rust HTTP，零第三方 API）。
  * - 总预算 cfg.memoryBudgetMs 硬帽，超时/失败/未配置 一律静默返回 ''，不阻断主动消息本体。
  * - cfg.memoryFolder 默认空 = 功能关闭（在插件 config.env 配 HEARTBEAT_MEMORY_FOLDER，如 "I.R.I.S.的记忆"）。
  * @returns {Promise<string>} 注入 prompt 的记忆块，或 ''
@@ -448,6 +608,43 @@ async function fetchMemoryBlock(name, shadow) {
   const userLines = shadow.digest.split('\n').filter(l => l.startsWith('用户: '));
   const query = (userLines[userLines.length - 1] || shadow.digest.split('\n')[0] || '').replace(/^用户: /, '').trim();
   if (!query) return '';
+  // 语义路径（优先）：蹭 RAGDiaryPlugin embedding 缓存做 KNN，命中=零远程请求
+  const ragPlugin = deps.pluginManager?.getServiceModule?.('RAGDiaryPlugin');
+  if (ragPlugin?.getEmbeddingFromCache && ragPlugin?.sanitizeForEmbedding) {
+    try {
+      // 键格式陷阱：缓存键=sha256({text: sanitize(text).trim()})，必须先 sanitize 再 trim 才对得上
+      const sanitizedQuery = (typeof ragPlugin.sanitizeForEmbedding === 'function')
+        ? String(ragPlugin.sanitizeForEmbedding(query, 'user') || '').trim()
+        : query.trim();
+      let queryVector = ragPlugin.getEmbeddingFromCache(sanitizedQuery);
+      // miss 时试模糊匹配蹭近似向量（仍纯读零 API）
+      if (!queryVector && typeof ragPlugin.getFuzzyEmbeddingFromCache === 'function') {
+        const fuzzy = ragPlugin.getFuzzyEmbeddingFromCache(sanitizedQuery, { threshold: 0.92 });
+        queryVector = fuzzy?.vector || null;
+      }
+      if (queryVector && typeof ragPlugin.searchDiary === 'function') {
+        const candidates = await Promise.race([
+          ragPlugin.searchDiary([cfg.memoryFolder], queryVector, 5),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('semantic memory budget exceeded')), cfg.memoryBudgetMs)),
+        ]);
+        // searchDiary 返回候选数组 [{chunkText|text, score, ...}]，取前 3 条拼文本
+        const list = Array.isArray(candidates) ? candidates : (candidates?.results || []);
+        const text = list.slice(0, 3)
+          .map(c => c.chunkText || c.text || c.content || '')
+          .filter(Boolean)
+          .join('\n\n')
+          .slice(0, 900)
+          .trim();
+        if (text) {
+          return `\n你记得的相关事情（来自你自己的记忆笔记，自然融进语气，别照搬、别说"我查到"）：\n${text}\n`;
+        }
+        // 语义命中但拼不出文本 → 继续降级 BM25
+      }
+    } catch (_) {
+      // 语义路径任何失败静默降级 BM25
+    }
+  }
+  // 降级 BM25：DailyNoteSearcher 检索本地记忆文件夹
   const searcher = deps.pluginManager?.getServiceModule?.('DailyNoteSearcher');
   if (!searcher?.processToolCall) return '';
   try {
@@ -463,6 +660,133 @@ async function fetchMemoryBlock(name, shadow) {
   } catch (_) {
     return '';
   }
+}
+
+/**
+ * flushWhisperSediment（批6-D）：tick 内调用，检查该 agent 的悄悄话缓冲是否该沉淀。
+ * 遍历 whisperBuffers，筛出 agentName===name 且满足 flush 条件的 key：
+ * - 攒够轮次（turns.length - flushCursor >= cfg.whisperFlushMinTurns）
+ * - 或安静足够久（Date.now() - lastAppendAt >= cfg.whisperFlushIdleMinutes * 60000）
+ * - 或跨天
+ * 对每个命中的 key：
+ * 1. 看见过去：调 fetchMemoryBlock（现状 BM25）
+ * 2. 提取 prompt：构建"把这段往来整理成记忆笔记"的指令
+ * 3. 调 AgentAssistant 生成笔记正文
+ * 4. 若非 SKIP，调 DailyNote.create 写入 memoryFolder
+ * 5. 推进 flushCursor
+ * 全程不抛错阻断心跳，失败静默跳过。
+ */
+async function flushWhisperSediment(name) {
+  if (!cfg.whisperSedimentFolder) return;
+  ensureWhisperBufferLoaded();
+  const now = Date.now();
+  const today = new Date(now).toDateString();
+  const keysToFlush = [];
+  for (const [key, buffer] of whisperBuffers) {
+    if (buffer.agentName !== name) continue;
+    const unflushed = buffer.turns.length - buffer.flushCursor;
+    if (unflushed <= 0) continue;
+    // flush 条件：攒够轮次 / 安静足够久 / 跨天
+    const idleMs = now - buffer.lastAppendAt;
+    const lastDay = new Date(buffer.lastAppendAt).toDateString();
+    if (unflushed >= cfg.whisperFlushMinTurns || idleMs >= cfg.whisperFlushIdleMinutes * 60000 || lastDay !== today) {
+      keysToFlush.push(key);
+    }
+  }
+  if (keysToFlush.length === 0) return;
+  const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
+  const dailyNote = deps.pluginManager?.getServiceModule('DailyNote');
+  if (!assistant?.processToolCall) {
+    console.warn(`[AgentHeartbeat] flushWhisperSediment: AgentAssistant unavailable, skip`);
+    return;
+  }
+  if (!dailyNote?.processToolCall) {
+    console.warn(`[AgentHeartbeat] flushWhisperSediment: DailyNote unavailable, skip`);
+    return;
+  }
+  for (const key of keysToFlush) {
+    const buffer = whisperBuffers.get(key);
+    if (!buffer) continue;
+    const segment = buffer.turns.slice(buffer.flushCursor);
+    if (segment.length === 0) continue;
+    try {
+      // 1. 看见过去：取 segment 最后一条 user 消息作 query，调 fetchMemoryBlock
+      const userTurns = segment.filter(t => t.role === 'user');
+      const lastUserText = userTurns.length > 0 ? userTurns[userTurns.length - 1].text : '';
+      const mockShadow = lastUserText ? { digest: `用户: ${lastUserText}` } : null;
+      const memoryBlock = mockShadow ? await fetchMemoryBlock(name, mockShadow) : '';
+      // 2. 构建提取 prompt
+      const transcript = segment.map(t => `${t.role === 'user' ? '用户' : name}: ${t.text}`).join('\n');
+      const extractionPrompt = [
+        `你是 ${name}。下面是你与阿漂最近一段悄悄话往来：`,
+        '',
+        transcript,
+        memoryBlock,
+        '',
+        '任务：把这段往来整理成一条记忆笔记。要点：',
+        '- 抓住值得记的事（心情、关心的事、留下的话头）',
+        '- 延续已有的 Tag（相关旧记忆里的 Tag 可以沿用）',
+        '- 不要复述你自己说过的话、不要长篇',
+        '- 若真没什么值得记的（纯闲聊/无实质内容），只回复 SKIP',
+        '',
+        '直接输出笔记正文（一两段话）+ 末尾一行 Tag:（逗号分隔）。如无价值，只回 SKIP。'
+      ].filter(Boolean).join('\n');
+      // 3. 调 AgentAssistant 生成笔记正文（独立 session_id 避免污染主动消息上下文）
+      let timeoutId;
+      const extractRes = await Promise.race([
+        assistant.processToolCall({
+          agent_name: name,
+          prompt: extractionPrompt,
+          maid: '系统心跳',
+          temporary_contact: true,
+          session_id: `whisper-sediment:${name}:${buffer.topicId}`,
+          inject_tools: ''
+        }),
+        new Promise((_, rej) => { timeoutId = setTimeout(() => rej(new Error('whisper extract timeout')), cfg.whisperMemoryBudgetMs); })
+      ]).finally(() => clearTimeout(timeoutId));
+      const extractedText = trim(extractRes?.content?.find(x => x.type === 'text')?.text || extractRes?.result || extractRes, 2000);
+      if (!extractedText || isOkNoop(extractedText) || extractedText.toUpperCase().includes('SKIP')) {
+        // 模型判定无价值，推进 cursor 但不写文件
+        buffer.flushCursor = buffer.turns.length;
+        console.log(`[AgentHeartbeat] flushWhisperSediment: ${key} extracted SKIP, cursor advanced`);
+        continue;
+      }
+      // 4. 拆分 Content 与 Tag
+      const lines = extractedText.split('\n').map(l => l.trim()).filter(Boolean);
+      let content = '';
+      let tag = '';
+      const tagLineIdx = lines.findIndex(l => l.startsWith('Tag:') || l.startsWith('Tag：'));
+      if (tagLineIdx >= 0) {
+        content = lines.slice(0, tagLineIdx).join('\n');
+        tag = lines[tagLineIdx].replace(/^Tag[:：]\s*/, '').trim();
+      } else {
+        content = extractedText;
+      }
+      if (!tag) tag = '悄悄话沉淀';
+      // 5. 调 DailyNote.create 写入（复用 race 超时）
+      timeoutId = null;
+      const writeRes = await Promise.race([
+        dailyNote.processToolCall({
+          command: 'create',
+          maid: name,
+          folder: cfg.whisperSedimentFolder,
+          Content: content,
+          Tag: tag,
+          fileName: '心跳悄悄话'
+        }),
+        new Promise((_, rej) => { timeoutId = setTimeout(() => rej(new Error('whisper write timeout')), cfg.whisperMemoryBudgetMs); })
+      ]).finally(() => clearTimeout(timeoutId));
+      if (writeRes?.status === 'success') {
+        buffer.flushCursor = buffer.turns.length;
+        console.log(`[AgentHeartbeat] flushWhisperSediment: ${key} flushed → ${writeRes.result?.fileName || 'ok'}`);
+      } else {
+        console.warn(`[AgentHeartbeat] flushWhisperSediment: ${key} write failed, cursor not advanced:`, writeRes?.error || 'unknown');
+      }
+    } catch (flushErr) {
+      console.error(`[AgentHeartbeat] flushWhisperSediment: ${key} failed (non-fatal):`, flushErr.message);
+    }
+  }
+  scheduleWhisperBufferSave();
 }
 
 /**
@@ -706,6 +1030,8 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
   const state = stateFor(name); state.lastRunAt = new Date(started).toISOString();
   try {
     await fsp.mkdir(cfg.stateDir, { recursive: true }); const lock = path.join(cfg.stateDir, `.${name}.run.lock`); await fsp.appendFile(lock, ''); release = await lockfile.lock(lock, { retries: 0, stale: cfg.maxRun * 1000, realpath: false });
+    // 批6-D 悄悄话沉淀：tick 内优先检查缓冲，独立于主动消息投递，失败不阻断心跳
+    try { await flushWhisperSediment(name); } catch (flushErr) { console.error(`[AgentHeartbeat] flushWhisperSediment failed (non-fatal):`, flushErr); }
     if (state.pendingDelivery?.message) {
       try {
         // 批5-D：重试与正常投递同路径（话题注入），不再降级成通知条
@@ -941,6 +1267,7 @@ module.exports = {
   pushProactive,
   getPendingSince, onProactiveReply,
   getScenarioConfig, setScenarioConfig,
+  appendWhisperTranscript,
   _test: { normalizeAgent, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, pushProactive, evaluateEvents, buildScenarioPrompt, parseTimeNodes, minutesAgoLabel, openHerSnapshotFull, shadowFor, recordProactiveLog, getPendingSince, nextProactiveSeq, onProactiveReply, fetchMemoryBlock, evaluateBreaker, resetBreaker, run,
     // 测试隔离床：清空跨测试共享的单例状态，避免环境污染导致 mock 断言串味
     resetTestHarness: () => { states.clear(); running.clear(); queued.clear(); for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); stopping = false; },
