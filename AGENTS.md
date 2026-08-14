@@ -1,5 +1,18 @@
 # 项目知识库
 
+## ⚙️ 工程机制（开工前必读 / 收尾时对照）
+
+> 本仓有一套**自定义工程留存机制**，不是普通项目。开工动手前与收尾完成前，先读本段对应权威文档，不凭局部会话印象拼凑。
+
+- **权威文档**：根 [`CONTEXT.md`](./CONTEXT.md)（领域术语表 + 决策索引 + §工作流规矩 + §红线）｜[`docs/adr/`](./docs/adr/)（架构决策记录，0001 心跳契约 / 0002 留存机制）｜[`docs/agents/domain.md`](./docs/agents/domain.md)（ADR 布局与消费规则）
+- **批次边界四件套守恒**（任何一批完成即执行，详见 `CONTEXT.md` §工作流规矩 + ADR-0002）：
+  1. 关闭 `.scratch/<feature>/issues/` 票据（或 GH issue）
+  2. 更新助手 memory 进度账本
+  3. 产生不可逆决策 → 新增 `docs/adr/NNNN-*.md` + 更新 `docs/adr/README.md` 与 `CONTEXT.md` 决策索引
+  4. 提交信息带批次前缀（如 `feat(heartbeat)`），跨仓（VCPToolBox + VCPChat）同步提交
+- **红线**：绝不触第三方 API 短测/探测（见 `CONTEXT.md` §红线）；OpenHerPersona 只读 snapshot；写 dailynote 需目录白名单 + 显式授权
+- **术语**：输出涉及领域概念时用 `CONTEXT.md` 术语表定义的词，不漂移成同义词；输出与现存 ADR 矛盾时显式 surface，不悄悄覆盖
+
 ## 📚 完整文档体系
 
 VCPToolBox 拥有完整的全景文档体系，从 **[docs/DOCUMENTATION_INDEX.md](./docs/DOCUMENTATION_INDEX.md)** 开始浏览。
