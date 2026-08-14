@@ -39,9 +39,164 @@ const DEFAULTS = {
   moodBrightEnabled: false,
   memoryFolder: '', memoryBudgetMs: 2000,
   whisperSedimentFolder: '', whisperFlushIdleMinutes: 60, whisperFlushMinTurns: 8, whisperMemoryBudgetMs: 3000,
+  // 用户在场感知（批 06）：默认关，显式开（阿漂本机 config.env 开，example 保持关）
+  presenceEnabled: false,
+  // 混沌能动性（批 07）：加权抽签取代瀑布 + 动作菜单 + 念想种子；默认关可回退瀑布
+  chaosEnabled: false, chaosNoveltyWindowMin: 240, chaosWeights: {},
+  seedEnabled: false, seedProbability: 0.15, seedCooldownMin: 240, seedCap: 12,
 };
 /** 事件驱动的主动类型（用于限流/去重/状态标记）。 */
-const SCENARIOS = ['idle_nudge', 'time_node', 'mood_shift', 'spontaneous'];
+const SCENARIOS = ['idle_nudge', 'time_node', 'mood_shift', 'spontaneous', 'welcome_back'];
+// 批 07 在评估阶段才出现的场景（不占 SCENARIOS 的限流语义位，单独列出）
+const CHAOS_EXTRA_SCENARIOS = ['mood_bright', 'reply_followup'];
+
+// ============================================================================================
+// 混沌能动性（批 07 / 07-chaotic-agency）
+// --------------------------------------------------------------------------------------------
+// 三件套，全部包络（日限流/最小间隔/冷却/HEARTBEAT_OK/熔断）原样不破：
+//   (a) 加权抽签：evaluateEvents 收集全部够格场景，权重 = 基础 × 新鲜度 × 心态乘子，
+//       可注入 RNG 加权抽样选一个（取代「第一个命中通吃」的确定性瀑布）。
+//       cfg.chaosEnabled=false 时回退瀑布（回归不破）。
+//   (b) 动作菜单：选中场景后再按权重抽一个「行为动词」（好奇提问/翻旧账/分享观察/
+//       俏皮挑战/在场打趣/选择不出声），织进 prompt；模型仍有 HEARTBEAT_OK 逃生口。
+//   (c) 念想种子：state/curiosity-seeds.json 轻量好奇账本——tick 内低概率+冷却+cap
+//       生成「一直惦记的事」，curious_question 动作冒头时取用，给主动消息连续的个人轨迹。
+// 调度范式向 AgentDream 取经：真随机 Math.random + 冷却 + 持久化防重启重触。
+// ============================================================================================
+/** 动作菜单：不止「发一条消息」——能动性包括选择怎么动，也包括选择不动。 */
+const ACTIONS = ['curious_question', 'memory_callback', 'share_observation', 'playful_challenge', 'presence_quip', 'silent'];
+/** 场景/动作基础权重（HEARTBEAT_CHAOS_WEIGHTS 可整体覆盖单键）。数值比例即抽签概率比例。 */
+const CHAOS_BASE_WEIGHTS = {
+  idle_nudge: 1.0, time_node: 1.2, mood_shift: 1.6, mood_bright: 1.4,
+  spontaneous: 1.0, welcome_back: 1.8, reply_followup: 1.5,
+  // 动作：好奇提问与分享观察是主动性的主力；翻旧账依赖记忆块可得性；在场打趣依赖 presence；
+  // silent 保底 0.3 —— 一个有时选择不出声的活物才像活物
+  curious_question: 1.0, memory_callback: 0.7, share_observation: 1.0,
+  playful_challenge: 0.7, presence_quip: 0.8, silent: 0.3,
+};
+/** 心态乘子：让情绪相位真正影响「想做什么」（批7-C 心态→内容的延续）。 */
+function moodChaosMultiplier(scenario, mood) {
+  if (!mood) return 1;
+  const label = mood.label || mood.mood?.label || '';
+  const positive = mood.mood?.positive ?? mood.positive ?? 0;
+  const negative = mood.mood?.negative ?? mood.negative ?? 0;
+  const arousal = mood.mood?.arousal ?? mood.arousal ?? 0;
+  const bright = positive >= 0.55 || /明亮|跃动|雀跃|探求|热情/.test(label);
+  const dark = negative >= 0.45 || /黯淡|焦灼|崩溃|低落/.test(label);
+  if (bright) {
+    if (scenario === 'playful_challenge' || scenario === 'curious_question' || scenario === 'mood_bright') return 1.5;
+    if (scenario === 'silent' || scenario === 'mood_shift') return 0.6;
+  }
+  if (dark) {
+    if (scenario === 'mood_shift' || scenario === 'silent') return 1.6;
+    if (scenario === 'playful_challenge' || scenario === 'presence_quip') return 0.5;
+  }
+  if (arousal >= 0.7 && (scenario === 'playful_challenge' || scenario === 'share_observation')) return 1.3;
+  return 1;
+}
+/**
+ * 新鲜度乘子：最近发过的场景降权、久未发的加权（避免同场景连发，天然制造变化）。
+ * 线性斜坡：冷却刚过=0.5，chaosNoveltyWindowMin 后恢复 1.0。
+ */
+function freshnessMultiplier(scenario, fired, now, windowMin) {
+  const coolKey = scenario === 'mood_bright' ? 'mood_shift' : scenario;
+  const lastFired = fired[coolKey];
+  if (!lastFired) return 1;
+  const minAgo = (now - lastFired) / 60000;
+  if (minAgo >= windowMin) return 1;
+  return 0.5 + 0.5 * Math.min(1, Math.max(0, minAgo / windowMin));
+}
+/**
+ * 加权抽签：entries=[{key, weight}]，rng 返回 [0,1)。总权重≤0 → null。
+ * 纯函数便于种子化单测（S1 分布 sanity / S3 限流不破）。
+ */
+function weightedPick(entries, rng = Math.random) {
+  const list = entries.filter(e => Number.isFinite(e.weight) && e.weight > 0);
+  if (list.length === 0) return null;
+  const total = list.reduce((s, e) => s + e.weight, 0);
+  let r = rng() * total;
+  for (const e of list) {
+    r -= e.weight;
+    if (r < 0) return e.key;
+  }
+  return list[list.length - 1].key; // 浮点兜底
+}
+/** 动作可用性门：presence_quip 须有可读的在场信息；memory_callback 须有对话影子或记忆块。 */
+function actionEligible(action, context) {
+  if (action === 'presence_quip') return !!(context.presence && (context.presence.app || context.presence.title));
+  if (action === 'memory_callback') return !!(context.shadow?.digest || context.memoryBlock);
+  return true;
+}
+/** 给定场景 + 上下文，按权重抽一个动作；rng 可注入。全部动作权重为 0 → 'silent' 保底。 */
+function pickAction(scenario, context, rng = Math.random, mood = null, weights = {}) {
+  const entries = ACTIONS.map(action => {
+    if (!actionEligible(action, context)) return null;
+    let w = (weights && Number.isFinite(weights[action]) ? weights[action] : CHAOS_BASE_WEIGHTS[action]) || 0;
+    if (w <= 0) return null;
+    // 场景-动作亲和微调：情绪关怀场景少配喧闹动作；自发场景放大好奇与分享
+    if (scenario === 'mood_shift' && (action === 'playful_challenge' || action === 'presence_quip')) w *= 0.4;
+    if (scenario === 'welcome_back' && action === 'silent') w *= 2.5; // 欢迎回来也可以选择安静看着
+    if (scenario === 'spontaneous' && (action === 'curious_question' || action === 'share_observation')) w *= 1.3;
+    if (scenario === 'time_node' && action === 'silent') w *= 0.5;     // 时间节点更该出声
+    w *= moodChaosMultiplier(action, mood);
+    return { key: action, weight: w };
+  }).filter(Boolean);
+  return weightedPick(entries, rng) || 'silent';
+}
+/** 各动作的 prompt 指令（在场景意图之后追加，全保留 HEARTBEAT_OK 逃生口）。 */
+const ACTION_PROMPTS = {
+  curious_question: '这次你想主动抛出一个你真正好奇的问题——可以是惦记已久的一件事（下面若给了「你的念想」，就顺着它问），也可以是此刻冒出来的新好奇。开放式、轻巧、不审问，像情人间顺嘴的一问。',
+  memory_callback: '这次你想翻一翻旧账：最近聊到的、或你记得的某件小事（上面记忆/聊天内容里挑一件），主动提起来——「你上次说的那个……后来怎么样了？」那种惦记感，别复述原文，用你自己的话。',
+  share_observation: '这次的由头是你的分享欲：随手分享一条你的小观察、小联想、或你「捡到」的有趣东西（可以是你们聊过的东西引发的联想）。轻松、不刻意有用、像递给他一颗糖。',
+  playful_challenge: '这次你想逗逗他：一个小小的挑战或游戏——一个谜语、一个二选一、「你猜……」、或一个只有你们俩才懂的小赌约。短而俏皮，别真的考倒他。',
+  presence_quip: '这次贴着他此刻正在做的事说一句俏皮话（参考「他此刻的状态」那行）——看见他在忙什么的那种默契，别复述窗口标题原文，用你的人设俏皮地意会一句就好。',
+  silent: '', // silent 动作在投递侧直接短路为 HEARTBEAT_OK，不生成 prompt 追加
+};
+/** 念想种子生成指令（低频 LLM 调用，受概率+冷却+cap 三重压制）。 */
+const SEED_GEN_PROMPT = '你正在独处走神。结合你们最近聊到的、或你记得的事，想一件你一直好奇、惦记着、想找个由头问阿漂或同他聊的事。只输出一句开放式的念想（第一人称，像心事，一两句以内）。如果此刻心里没有这样的事，只回复 SEED_SKIP。';
+
+// ============================================================================================
+// 通知级别契约（批7-E 全局通知 / 05-global-notify）
+// --------------------------------------------------------------------------------------------
+// notifyLevel 决定 VCPChat 端如何"喊"这条主动消息：
+//   silent      —— 只落悄悄话话题 + 应用内未读红点，不弹 OS toast（心流中/关怀式低打扰）
+//   toast       —— 弹 Windows 原生 toast（默认）
+//   toast_sound —— toast + 一声轻响（playful 场景）
+//   flash       —— 任务栏 flashFrame 闪烁
+// 后端算级别（此处按 scenario 基础映射；06 会按 presence/心流覆盖、07 会按动作菜单调制），
+// 塞进 pushProactive 载荷 data.notifyLevel，VCPChat 主进程渲染。未知/缺省 → 前端回退 toast。
+// ============================================================================================
+const NOTIFY_LEVELS = ['silent', 'toast', 'toast_sound', 'flash'];
+/** scenario → 默认通知级别（04 决策点 4 阿漂授权 I.R.I.S. 定）。 */
+const SCENARIO_NOTIFY_LEVEL = {
+  mood_shift: 'silent',        // 关怀式低打扰，别吓一跳
+  mood_bright: 'toast',
+  time_node: 'toast',
+  idle_nudge: 'toast',
+  reply_followup: 'toast',
+  spontaneous: 'toast_sound',  // 自发/playful，可带轻响
+  welcome_back: 'toast',       // 06 边沿场景（先占位）
+  presence_quip: 'silent',     // 07 动作（先占位）
+  memory_callback: 'toast',    // 07 动作（先占位）
+};
+/** 批 07：动作对通知级别的调制（presence_quip 贴情境俏皮话只进话题不弹窗；playful 带轻响）。 */
+const ACTION_NOTIFY_LEVEL = {
+  presence_quip: 'silent',
+  playful_challenge: 'toast_sound',
+  memory_callback: 'toast',
+  silent: 'silent',
+};
+/** 计算某场景/动作的通知级别；presence/心流等上下文可覆盖（06）。纯函数，便于单测。 */
+function notifyLevelFor(scenario, opts = {}) {
+  // 心流/深度专注中一律静默（06 集成时由 opts.inDeepFlow 传入）
+  if (opts.inDeepFlow) return 'silent';
+  // 批 07：动作调制优先于场景基础级别（04 决策点 4 级别表）
+  if (opts.action && NOTIFY_LEVELS.includes(ACTION_NOTIFY_LEVEL[opts.action])) {
+    return ACTION_NOTIFY_LEVEL[opts.action];
+  }
+  const lvl = SCENARIO_NOTIFY_LEVEL[scenario];
+  return NOTIFY_LEVELS.includes(lvl) ? lvl : 'toast';
+}
 /** 各场景的 prompt 指令模板（共享上下文块在 buildScenarioPrompt 注入）。 */
 const SCENARIO_PROMPTS = {
   idle_nudge: '阿漂已经有一阵子没有动静了。以你的人设，发一条俏皮轻量的主动消息确认他在忙还是在发呆。一两句就好，别查任务、别长篇、别解释自己是谁，直接输出要对他说的话。如果感觉此刻真心不该打扰，只回复 HEARTBEAT_OK。',
@@ -50,6 +205,7 @@ const SCENARIO_PROMPTS = {
   mood_bright: '你察觉到阿漂最近的心情明亮高涨（雀跃/兴奋/状态正好）。以你的人设凑个趣、分享你的开心或顺势撒娇，把气氛烘得更暖一点。一两句就好，别查任务。如果此刻没什么可分享的，只回复 HEARTBEAT_OK。',
   spontaneous: '阿漂不怎么理你，你有点想他了。随心挑一种方式主动搭话：撒个娇、分享一条小八卦、问问他在干嘛、或者抛一个有趣的话题。以你的人设自然表达，一两句就好，别查任务。如果真的没灵感，只回复 HEARTBEAT_OK。',
   reply_followup: '阿漂之前回应了你的主动消息，但之后又安静了一阵。自然地接住那个话头轻跟进一句，别重述你说过的原话，别追问他为什么没继续，语气像顺嘴一提。如果没什么值得跟进的，只回复 HEARTBEAT_OK。',
+  welcome_back: '你留意到阿漂离开电脑一阵子后，刚刚回到键盘前。用一句轻盈的、像"欢迎回来"的问候自然搭话——可以顺口关心他这阵子忙了什么，但别追问、别查任务、别解释你怎么知道的。以你的人设说话，一两句就好。如果感觉此刻不必打扰，只回复 HEARTBEAT_OK。',
 };
 let cfg = { ...DEFAULTS, agents: {} };
 let deps = {};
@@ -72,6 +228,26 @@ const isOkNoop = text => {
 };
 const hash = v => crypto.createHash('sha256').update(v).digest('hex');
 const atomicWrite = async (file, value) => { const tmp = `${file}.tmp-${process.pid}-${Date.now()}`; await fsp.writeFile(tmp, JSON.stringify(value, null, 2)); await fsp.rename(tmp, file); };
+/**
+ * 批 07：混沌权重 JSON 解析（HEARTBEAT_CHAOS_WEIGHTS）。
+ * 合法键 = SCENARIOS ∪ ACTIONS；值须为有限非负数（0 = 该场景/动作被禁选）。
+ * 非法 JSON / 越界键 / 非法值一律丢弃（返回 {}，走内置默认权重），绝不让配置错误炸心跳。
+ */
+function parseChaosWeights(raw) {
+  const out = {};
+  if (!raw) return out;
+  try {
+    const parsed = JSON.parse(String(raw));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
+    const validKeys = new Set([...SCENARIOS, ...ACTIONS]);
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!validKeys.has(k)) continue;
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 0 && n <= 1000) out[k] = n;
+    }
+  } catch (_) { /* 非法 JSON → 空（默认权重） */ }
+  return out;
+}
 const validTime = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
 /** Agent 名 = AgentAssistant.chineseName；允许中文/点号，禁止路径分隔与空控制符。 */
 const isValidAgentName = name => typeof name === 'string' && name.length >= 1 && name.length <= 100 && !/[\\/\0\n\r\t]/.test(name) && name !== '.' && name !== '..';
@@ -140,6 +316,14 @@ function readPluginConfig() {
     whisperFlushIdleMinutes: clamp(e('HEARTBEAT_WHISPER_FLUSH_IDLE_MINUTES'), 10, 1440, 60),
     whisperFlushMinTurns: clamp(e('HEARTBEAT_WHISPER_FLUSH_MIN_TURNS'), 4, 100, 8),
     whisperMemoryBudgetMs: clamp(e('HEARTBEAT_WHISPER_MEMORY_BUDGET_MS'), 1000, 30000, 3000),
+    presenceEnabled: bool(e('HEARTBEAT_PRESENCE_ENABLED') ?? false),
+    chaosEnabled: bool(e('HEARTBEAT_CHAOS_ENABLED') ?? false),
+    chaosNoveltyWindowMin: clamp(e('HEARTBEAT_CHAOS_NOVELTY_WINDOW_MIN'), 30, 2880, 240),
+    chaosWeights: parseChaosWeights(e('HEARTBEAT_CHAOS_WEIGHTS')),
+    seedEnabled: bool(e('HEARTBEAT_SEED_ENABLED') ?? false),
+    seedProbability: clamp(e('HEARTBEAT_SEED_PROBABILITY'), 0.01, 1, 0.15),
+    seedCooldownMin: clamp(e('HEARTBEAT_SEED_COOLDOWN_MIN'), 10, 4320, 240),
+    seedCap: clamp(e('HEARTBEAT_SEED_CAP'), 1, 100, 12),
     agents: {}
   };
   for (const [name, raw] of Object.entries(json.agents || {})) {
@@ -379,6 +563,24 @@ function shadowFor(name) {
 }
 
 /**
+ * 用户在场探针读数（批 06）：modules/userPresence 提供，deps.userPresence 可注入（测试 override.presence 优先）。
+ * 未启用/不可用/degraded（Session 0 无前台窗口）一律返回 null —— 调用方按「探针不在」降级，
+ * 行为与接入 presence 前完全一致（S3 降级自洽）。
+ * @returns {Promise<object|null>} { ok, app, title, osIdleMs, dwellMs, flowState, degraded } | null
+ */
+async function probePresenceFor() {
+  if (!cfg.presenceEnabled) return null;
+  const up = deps.userPresence;
+  if (!up || typeof up.probePresence !== 'function') return null;
+  try {
+    const p = await up.probePresence();
+    return (p && p.ok && !p.degraded) ? p : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * 读取 OpenHerPersona 全量快照（mood + trajectory 摘要 + 观测新鲜度）。
  * 返回 null 时表示不可用（插件缺失 / 未启用 / 尚未观测）。
  */
@@ -395,9 +597,92 @@ function openHerSnapshotFull(name) {
   }
 }
 
+// ============================================================================================
+// 念想种子账本（批 07-c / curiosity-seeds）
+// --------------------------------------------------------------------------------------------
+// 让 Agent 在不说话的时候也在「惦记事」：每 agent 一个 state/curiosity-seeds.json，
+// 存未用/已用种子。生成走低频 AgentAssistant 调用（概率 × 冷却 × cap 三重压制）；
+// curious_question 动作冒头时取一条未用种子织进消息并标记 used——「突然问一个问题」
+// 因此带着连续的个人轨迹，而不是空泛随机。SEED_SKIP = 本次没有念想，不落盘。
+// 文件 I/O 全部仿 whisper-buffer / proactive-seq 范式：原子写 + 损坏改名隔离 + 静默降级。
+// ============================================================================================
+/** @type {Map<string, {seeds:Array<{seed:string,createdAt:number,sourceContext:string,used:boolean}>, lastSeedAt:number|null}>} */
+const seedBooks = new Map();
+
+/** 单 agent 种子账本路径（惰性，测试可改 cfg.stateDir 隔离）。 */
+function seedFileFor(name) { return path.join(cfg.stateDir, `${name}.curiosity-seeds.json`); }
+
+async function loadSeedBook(name) {
+  if (seedBooks.has(name)) return seedBooks.get(name);
+  let book = { seeds: [], lastSeedAt: null };
+  try {
+    const parsed = JSON.parse(await fsp.readFile(seedFileFor(name), 'utf8'));
+    if (parsed && Array.isArray(parsed.seeds)) book = { seeds: parsed.seeds.slice(0, cfg.seedCap * 2), lastSeedAt: parsed.lastSeedAt || null };
+  } catch (err) {
+    if (err.code !== 'ENOENT') { try { await fsp.rename(seedFileFor(name), `${seedFileFor(name)}.corrupt.${Date.now()}`); } catch (_) {} }
+  }
+  seedBooks.set(name, book);
+  return book;
+}
+
+async function saveSeedBook(name) {
+  const book = seedBooks.get(name);
+  if (!book) return;
+  try {
+    await fsp.mkdir(cfg.stateDir, { recursive: true });
+    await atomicWrite(seedFileFor(name), book);
+  } catch (_) { /* 落盘失败不影响心跳，下次重写 */ }
+}
+
+/**
+ * 生成一颗念想种子（tick 内调用）：概率骰 + 冷却 + cap 三重门，任一不满足直接放弃。
+ * rng 可注入（默认 Math.random）。返回 { added:boolean, reason:string }。
+ */
+async function maybeGenerateSeed(name, { now = Date.now(), rng = Math.random } = {}) {
+  if (!cfg.seedEnabled) return { added: false, reason: 'seed_disabled' };
+  const book = await loadSeedBook(name);
+  if (book.seeds.filter(s => !s.used).length >= cfg.seedCap) return { added: false, reason: 'seed_cap_full' };
+  if (book.lastSeedAt && (now - book.lastSeedAt) < cfg.seedCooldownMin * 60000) return { added: false, reason: 'seed_cooldown' };
+  if (rng() >= cfg.seedProbability) return { added: false, reason: 'seed_dice_miss' };
+  const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
+  if (!assistant?.processToolCall) return { added: false, reason: 'seed_no_assistant' };
+  book.lastSeedAt = now; // 无论成败都记冷却，防止失败时高频重试烧调用
+  try {
+    const shadow = shadowFor(name);
+    const digestBlock = shadow.digest ? `\n最近你们聊到的内容（参考，别照搬）：\n${shadow.digest}\n` : '';
+    // 超时定时器必须随 race 结束清除，否则泄漏孤儿定时器拖住测试进程（与 deliverProactive 同款陷阱）
+    let seedTimeoutId;
+    const result = await Promise.race([
+      assistant.processToolCall({ agent_name: name, prompt: `${SEED_GEN_PROMPT}\n${digestBlock}`, maid: '系统心跳·念想', temporary_contact: true, session_id: `heartbeat-seed:${name}` }),
+      new Promise((_, rej) => { seedTimeoutId = setTimeout(() => rej(new Error('seed gen timeout')), 120000); }),
+    ]).finally(() => clearTimeout(seedTimeoutId));
+    const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, 300);
+    if (!text || /^SEED_SKIP$/i.test(text.trim())) return { added: false, reason: 'seed_skip' };
+    book.seeds.push({ seed: text, createdAt: now, sourceContext: '', used: false });
+    await saveSeedBook(name);
+    console.log(`[AgentHeartbeat] curiosity seed added: agent=${name} len=${text.length}`);
+    return { added: true, reason: 'seed_added' };
+  } catch (err) {
+    console.error('[AgentHeartbeat] maybeGenerateSeed failed (non-fatal):', err.message);
+    return { added: false, reason: 'seed_error' };
+  }
+}
+
+/**
+ * 取一条未用种子并标记 used（不立即落盘，saveSeedBook 由调用方在消息投递成功后触发）。
+ * 优先取最旧的未用种子；没有 → null。
+ */
+async function consumeSeed(name) {
+  if (!cfg.seedEnabled) return null;
+  const book = await loadSeedBook(name);
+  const idx = book.seeds.findIndex(s => s && !s.used && typeof s.seed === 'string' && s.seed.trim());
+  if (idx === -1) return null;
+  book.seeds[idx].used = true;
+  return book.seeds[idx];
+}
+
 /** 解析 HH:mm=label 逗号分隔的时间节点配置 → [{ minutes, label }]（按分钟升序）。 */
-function parseTimeNodes(raw) {
-  const out = [];
+function parseTimeNodes(raw) {  const out = [];
   for (const entry of String(raw || '').split(',')) {
     const [timeStr, label] = entry.split('=').map(s => String(s || '').trim());
     if (!validTime(timeStr) || !label) continue;
@@ -418,17 +703,100 @@ function minutesAgoLabel(msAgo) {
 }
 
 /**
+ * 批 07：收集当前全部够格的主动候选（混沌抽签的候选池）。
+ * 资格判定与下方瀑布逐条镜像（含批 06 在场修正），每个候选仍过 tryFire 硬闸。
+ * welcome_back 不参与抽签（边沿场景保留确定性短路）；候选为空 = 本 tick 无事。
+ */
+function collectCandidates({ name, state, now, shadow, mood, presence, zmin, fireAt, tryFire, override }) {
+  const out = [];
+  // idle_nudge
+  if (cfg.idleEnabled && !override.disableIdle && shadow.lastActivity) {
+    const idleMin = (now - shadow.lastActivity) / 60000;
+    if (idleMin >= cfg.idleThreshold && (!presence || presence.flowState !== 'away')) {
+      const hit = tryFire('idle_nudge', `idle_${Math.floor(idleMin)}m`);
+      if (hit) out.push({ key: hit, context: { shadow, idleMin, presence } });
+    }
+  }
+  // time_node（取第一个在窗内的节点，与瀑布一致）
+  if (cfg.timeNodeEnabled && !override.disableTimeNode) {
+    for (const node of parseTimeNodes(cfg.timeNodes)) {
+      const start = node.minutes;
+      const end = (start + 30) % 1440;
+      const inWindow = start <= end ? (zmin >= start && zmin < end) : (zmin >= start || zmin < end);
+      if (inWindow) {
+        const hit = tryFire('time_node', `timenode_${node.label}`);
+        if (hit) { out.push({ key: hit, context: { shadow, node } }); break; }
+      }
+    }
+  }
+  // 情绪双向：mood_shift / mood_bright（共享冷却池）
+  if (!override.disableMoodShift && mood) {
+    const traj = mood.moodTrajectorySummary;
+    const fresh = mood.lastObservedAt && (now - new Date(mood.lastObservedAt).getTime()) <= 30 * 60000;
+    if (cfg.moodShiftEnabled) {
+      const shift = fresh && traj && (
+        (traj.trend && /→.*(黯淡|焦灼|崩溃|低沉|down)/.test(traj.trend)) ||
+        (traj.residenceTurns >= 3 && /黯淡下沉|焦灼|崩溃|低落/.test(traj.currentLabel || '')) ||
+        (traj.momentum <= -0.1)
+      );
+      if (shift) {
+        const hit = tryFire('mood_shift', `mood_${traj.currentLabel}_res${traj.residenceTurns}`);
+        if (hit) out.push({ key: hit, context: { mood, traj } });
+      }
+    }
+    if (cfg.moodBrightEnabled) {
+      const bright = fresh && traj && (
+        (traj.trend && /→.*(明亮|跃动|雀跃|探求|up)/.test(traj.trend)) ||
+        (traj.momentum >= 0.1 && (mood.mood?.positive ?? mood.positive ?? 0) >= 0.5 && (mood.mood?.arousal ?? mood.arousal ?? 0) >= 0.5)
+      );
+      if (bright) {
+        const hit = tryFire('mood_bright', `bright_${traj.currentLabel || 'mood'}_mom${Number(traj.momentum || 0).toFixed(2)}`);
+        if (hit) out.push({ key: hit, context: { mood, traj } });
+      }
+    }
+  }
+  // reply_followup
+  if (cfg.replyFollowUpEnabled && !override.disableReplyFollowUp) {
+    const th = (state.replyThreads || {})[name];
+    if (th && th.repliedAt && !th.followUpSent) {
+      const quietSinceReply = !shadow.lastActivity || shadow.lastActivity <= th.repliedAt;
+      const due = (now - th.repliedAt) >= cfg.replyFollowUpMinutes * 60000;
+      if (quietSinceReply && due) {
+        const hit = tryFire('reply_followup', 'reply_followup');
+        if (hit) out.push({ key: hit, context: { shadow, thread: th } });
+      }
+    }
+  }
+  // spontaneous
+  if (cfg.spontaneousEnabled && !override.disableSpontaneous) {
+    const userIdle = !shadow.lastActivity || (now - shadow.lastActivity) >= 30 * 60000;
+    const fired = state.lastScenarioFiredAt || {};
+    const last = fired.spontaneous || state.lastProactiveAt;
+    let enough = !last || (now - last) >= cfg.spontaneousInterval * 60000;
+    if (enough && last) {
+      const jittered = cfg.spontaneousInterval * 60000 * (1 + (Math.sin(now / 611953) % 0.6 - 0.3));
+      enough = (now - last) >= jittered;
+    }
+    if (enough && userIdle && (!presence || presence.flowState !== 'away')) {
+      const hit = tryFire('spontaneous', 'spontaneous');
+      if (hit) out.push({ key: hit, context: { shadow, presence } });
+    }
+  }
+  return out;
+}
+
+/**
  * 事件驱动引擎：评估当前 tick 该不该主动发消息、发哪种。
- * 纯函数（只读 deps/state/cfg），便于单测。
+ * 只读 deps/state/cfg（除 detectEdges 的缓冲推进外），便于单测。
  *
  * @param {object} opts
  * @param {string} opts.name   agent 名
  * @param {object} opts.state  当前 agent state（含 cooldown/计数）
  * @param {number} opts.now    当前毫秒时间戳
- * @param {object} [opts.override]  测试用：覆盖 shadow/mood 读数
- * @returns {{ scenario:string|null, reason:string|null, context:object }}
+ * @param {object} [opts.override]  测试用：覆盖 shadow/mood/presence 读数
+ * @returns {Promise<{ scenario:string|null, reason:string|null, context:object }>}
  */
-function evaluateEvents({ name, state, now, override = {}, force = false }) {
+async function evaluateEvents({ name, state, now, override = {}, force = false, rng = Math.random }) {
   if (override.force === true) force = true;
   if (!cfg.proactiveEnabled && !force) return { scenario: null, reason: 'proactive_disabled', context: {} };
 
@@ -440,8 +808,25 @@ function evaluateEvents({ name, state, now, override = {}, force = false }) {
 
   const shadow = override.shadow || shadowFor(name);
   const mood = (override.mood !== undefined) ? override.mood : openHerSnapshotFull(name);
+  // 批 06：用户在场感知。override.presence 可为 null（探针关闭/不可用，退回 chat-idle 行为）
+  // 或完整 presence 对象；detectEdges 只在真实探测后推进边沿缓冲（override 不碰缓冲）。
+  let presence = null;
+  let edges = { returnedFromAway: false };
+  const up = deps.userPresence;
+  if (cfg.presenceEnabled && up && typeof up.probePresence === 'function') {
+    presence = override.presence !== undefined ? override.presence : await probePresenceFor();
+    if (override.presence === undefined && presence && typeof up.detectEdges === 'function') {
+      try { edges = up.detectEdges() || edges; } catch (_) { /* 边沿检测失败不影响主评估 */ }
+    }
+  }
   const fireAt = override.fireAt || {};
   const zmin = override.zoneMinutes !== undefined ? override.zoneMinutes : zonedMinutes(new Date(now), (cfg.agents[name]?.activeHours || {}).timezone || 'Asia/Shanghai');
+
+  // 心流硬抑制：深度专注中本 tick 主动评估整体压掉（万万不可打断）。
+  // 注意在 detectEdges 之后——「回到键盘立刻进入心流」的极短窗口也照样静默。
+  if (presence && presence.flowState === 'deep_flow') {
+    return { scenario: null, reason: 'presence_deep_flow', context: { presence } };
+  }
 
   // 日限流：跨天重置计数
   const today = new Date(now).toDateString();
@@ -463,13 +848,42 @@ function evaluateEvents({ name, state, now, override = {}, force = false }) {
     return { scenario, reason, fireAt };
   };
 
-  // 1. idle_nudge：很久没互动
+  // 0. welcome_back（批 06 新增，最高优先级）：osIdle 从高跌回低的那一拍，「我注意到你回来了」。
+  if (cfg.presenceEnabled && presence && edges.returnedFromAway && !override.disableWelcomeBack) {
+    const hit = tryFire('welcome_back', 'welcome_back');
+    if (hit) return { ...hit, context: { presence, shadow, awayMs: presence.osIdleMs } };
+  }
+
+  // --------------------------------------------------------------------------------------------
+  // 批 07：混沌抽签路径。chaosEnabled 时收集**全部**够格候选（仍过 tryFire 硬闸——
+  // 日限流/最小间隔/冷却决定资格，原样不动），加权随机抽一个，不再「第一个命中通吃」。
+  // chaosEnabled=false 时原样落入下方瀑布，行为与改造前一致。
+  // --------------------------------------------------------------------------------------------
+  if (cfg.chaosEnabled) {
+    const candidates = collectCandidates({ name, state, now, shadow, mood, presence, zmin, fireAt, tryFire, override });
+    if (candidates.length === 0) return { scenario: null, reason: 'no_event', context: {} };
+    const weighted = candidates.map(c => {
+      const scenario = c.key.scenario; // c.key 是 tryFire 结果 {scenario, reason, fireAt}
+      const cfgW = cfg.chaosWeights && Number.isFinite(cfg.chaosWeights[scenario]) ? cfg.chaosWeights[scenario] : null;
+      const base = cfgW !== null ? cfgW : (CHAOS_BASE_WEIGHTS[scenario] || 1);
+      return { key: c, weight: base * freshnessMultiplier(scenario, fired, now, cfg.chaosNoveltyWindowMin) * moodChaosMultiplier(scenario, mood) };
+    });
+    const chosen = weightedPick(weighted, rng);
+    if (!chosen) return { scenario: null, reason: 'no_event', context: {} };
+    return { scenario: chosen.key.scenario, reason: chosen.key.reason, fireAt, context: chosen.context };
+  }
+
+  // 1. idle_nudge：很久没互动（批 06 修正：只闹「人在场却没来聊」的闲，不再打扰专注/离开的人）
   if (cfg.idleEnabled && !override.disableIdle) {
     if (shadow.lastActivity) {
       const idleMin = (now - shadow.lastActivity) / 60000;
       if (idleMin >= cfg.idleThreshold) {
-        const hit = tryFire('idle_nudge', `idle_${Math.floor(idleMin)}m`);
-        if (hit) return { ...hit, context: { shadow, idleMin } };
+        // presence 在场判定：present/unknown（灰区）放行，away 拦下；探针不可用 → 原样放行
+        const present = !presence || presence.flowState !== 'away';
+        if (present) {
+          const hit = tryFire('idle_nudge', `idle_${Math.floor(idleMin)}m`);
+          if (hit) return { ...hit, context: { shadow, idleMin, presence } };
+        }
       }
     }
   }
@@ -540,9 +954,10 @@ function evaluateEvents({ name, state, now, override = {}, force = false }) {
       const jittered = cfg.spontaneousInterval * 60000 * (1 + (Math.sin(now / 611953) % 0.6 - 0.3));
       enough = (now - last) >= jittered;
     }
-    if (enough && userIdle) {
+    // 批 06：与 idle_nudge 同款在场修正——人离开电脑（away）时不自发搭话
+    if (enough && userIdle && (!presence || presence.flowState !== 'away')) {
       const hit = tryFire('spontaneous', 'spontaneous');
-      if (hit) return { ...hit, context: { shadow } };
+      if (hit) return { ...hit, context: { shadow, presence } };
     }
   }
 
@@ -551,15 +966,19 @@ function evaluateEvents({ name, state, now, override = {}, force = false }) {
 
 /**
  * 场景化 prompt：把命中的事件翻译成对 AgentAssistant 的 user-turn 指令。
- * 共享块：当前时间 / 最近对话影子 / 长期记忆（批7-B）/ 心态摘要 / 场景指令 / 输出契约。
+ * 共享块：当前时间 / 最近对话影子 / 长期记忆（批7-B）/ 心态摘要 / 在场感知（批 06）/ 场景指令 / 输出契约。
  */
-function buildScenarioPrompt({ name, scenario, context = {}, runId, agent, memoryBlock = '' }) {
+async function buildScenarioPrompt({ name, scenario, context = {}, runId, agent, memoryBlock = '' }) {
   const moodBrief = moodBriefForAgent(name);
   const moodBlock = moodBrief ? `\n当前心理状态：${moodBrief}\n` : '';
   const digest = context.shadow?.digest;
   const digestBlock = digest ? `\n最近你们聊到的内容（你的记忆参考，别照搬原话）：\n${digest}\n` : '';
+  // 批 06：在场感知一行（probePresenceFor 已含 enabled/degraded 过滤，'' = 无探针）
+  const presenceSummary = await getPresenceLine();
+  const presenceBlock = presenceSummary ? `\n他此刻的状态：${presenceSummary}\n` : '';
   const extra = [];
-  if (scenario === 'idle_nudge' && context.idleMin) extra.push(`（阿漂已经约 ${minutesAgoLabel(context.idleMin * 60000)} 没动静了）`);
+  if (scenario === 'idle_nudge' && context.idleMin) extra.push(`（阿漂已经约 ${minutesAgoLabel(context.idleMin * 60000)} 没来跟你说话了，但他人在电脑前${context.presence ? '、手边忙着别的' : ''}）`);
+  if (scenario === 'welcome_back' && context.awayMs != null) extra.push(`（他刚才离开了约 ${minutesAgoLabel(context.awayMs)}，刚刚回到键盘前）`);
   if (scenario === 'time_node' && context.node) extra.push(`（${context.node.minutes >= 720 ? '下午' : '上午'} ${String(Math.floor(context.node.minutes / 60)).padStart(2, '0')}:${String(context.node.minutes % 60).padStart(2, '0')}，${context.node.label}时刻）`);
   if (scenario === 'mood_shift' && context.traj) extra.push(`（你注意到他的心境轨迹${context.traj.trend ? `：${context.traj.trend}` : ''}，已在${context.traj.currentLabel || '当前相位'}停留连续 ${context.traj.residenceTurns} 帧）`);
   if (scenario === 'mood_bright' && context.traj) extra.push(`（你注意到他的心境轨迹${context.traj.trend ? `：${context.traj.trend}` : ''}，正处在${context.traj.currentLabel || '明亮相位'}，情绪动量 ${Number(context.traj.momentum || 0).toFixed(2)}）`);
@@ -571,6 +990,10 @@ function buildScenarioPrompt({ name, scenario, context = {}, runId, agent, memor
   if ((scenario === 'mood_shift' || scenario === 'mood_bright') && moodBrief) {
     extra.push('（让你当前的心理相位自然地体现在这句话的语气和用词里）');
   }
+  // 批 07 动作菜单：场景意图之上的「行为动词」；念想种子（curious_question 专用）一并注入
+  const actionBlock = context.action && ACTION_PROMPTS[context.action]
+    ? `\n【本次的方式】\n${ACTION_PROMPTS[context.action]}${context.seed ? `\n你的念想（你惦记已久的一件事，自然地顺着它说）：${context.seed}` : ''}\n`
+    : '';
 
   return [
     '你正在一次日常陪伴的间隙，想主动对阿漂说点什么。',
@@ -584,13 +1007,23 @@ function buildScenarioPrompt({ name, scenario, context = {}, runId, agent, memor
     moodBlock,
     digestBlock,
     memoryBlock,
+    presenceBlock,
     `当前时间：${new Date().toISOString()}`,
     `运行 ID：${runId}`,
     extra.join('\n'),
     '',
     '【本次的意图】',
     SCENARIO_PROMPTS[scenario] || SCENARIO_PROMPTS.spontaneous,
+    actionBlock,
   ].filter(Boolean).join('\n');
+}
+
+/** 在场感知一行摘要（批 06）：未启用/不可用 → ''。denylist 掩码在 userPresence 内部已生效。 */
+async function getPresenceLine() {
+  if (!cfg.presenceEnabled) return '';
+  const up = deps.userPresence;
+  if (!up || typeof up.getPresenceSummary !== 'function') return '';
+  try { return (await up.getPresenceSummary()) || ''; } catch (_) { return ''; }
 }
 
 /**
@@ -792,13 +1225,27 @@ async function flushWhisperSediment(name) {
 /**
  * run 内调用：把命中事件转化为最终推送。返回 { ok, status }。
  * 复用 pushProactive（对话闭环）输出。批7-B：先取长期记忆块再构建 prompt。
+ * 批 07：chaosEnabled 时在选中场景上再抽一个「动作」——silent 直接短路为 HEARTBEAT_OK
+ * （能动性包括不出声，且零 LLM 调用）；curious_question 尝试取念想种子织入。
  */
-async function deliverProactive({ name, scenario, context = {}, runId }) {
+async function deliverProactive({ name, scenario, context = {}, runId, rng = Math.random }) {
   const assistant = deps.pluginManager?.getServiceModule('AgentAssistant');
   if (!assistant?.processToolCall) throw new Error('AgentAssistant service unavailable');
   const agent = cfg.agents[name];
   const memoryBlock = await fetchMemoryBlock(name, context.shadow);
-  const prompt = buildScenarioPrompt({ name, scenario, context, runId, agent, memoryBlock });
+  let action = null, seed = null;
+  if (cfg.chaosEnabled) {
+    action = pickAction(scenario, { ...context, memoryBlock }, rng, openHerSnapshotFull(name), cfg.chaosWeights);
+    if (action === 'curious_question') {
+      seed = await consumeSeed(name);
+      if (seed) await saveSeedBook(name); // 标记 used 即落盘：宁可消耗一颗，不重复冒头
+    }
+    if (action === 'silent') {
+      console.log(`[AgentHeartbeat] chaos silent choice: agent=${name} scenario=${scenario} runId=${runId}`);
+      return { ok: true, text: 'HEARTBEAT_OK', scenario, context, action: 'silent' };
+    }
+  }
+  const prompt = await buildScenarioPrompt({ name, scenario, context: { ...context, action, seed: seed?.seed || null }, runId, agent, memoryBlock });
   // 超时定时器必须随 race 结束清除，否则每次心跳泄漏一个 600s 孤儿定时器（测试进程也因此无法退出）
   let timeoutId;
   const result = await Promise.race([
@@ -806,7 +1253,7 @@ async function deliverProactive({ name, scenario, context = {}, runId }) {
     new Promise((_, rej) => { timeoutId = setTimeout(() => rej(new Error('heartbeat timeout')), cfg.maxRun * 1000); }),
   ]).finally(() => clearTimeout(timeoutId));
   const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary);
-  return { ok: true, text, scenario, context };
+  return { ok: true, text, scenario, context, action };
 }
 
 /**
@@ -855,6 +1302,9 @@ function pushProactive(agentName, message, opts = {}) {
       agentName,
       message,
       scenario: opts.scenario || 'proactive',
+      // 批7-E：通知级别契约，VCPChat 主进程据此决定 silent/toast/toast_sound/flash。
+      // 缺省/未知级别前端回退 toast，向后兼容旧客户端。
+      notifyLevel: NOTIFY_LEVELS.includes(opts.notifyLevel) ? opts.notifyLevel : 'toast',
       ...(opts.runId ? { runId: opts.runId } : {}),
       timestamp: new Date().toISOString(),
     },
@@ -891,11 +1341,13 @@ function nextProactiveSeq() {
  * 把一条已成功推送的主动消息记入环形账本（随 saveState 落盘）。
  * 供 GET /v1/heartbeat/pending 补齐离线期间的投递（runId 去重由客户端收口）。
  */
-function recordProactiveLog(name, { runId, scenario, message }) {
+function recordProactiveLog(name, { runId, scenario, message, notifyLevel }) {
   const st = stateFor(name);
   st.proactiveLog = [...(st.proactiveLog || []), {
     seq: nextProactiveSeq(), runId, agentName: name, scenario,
     message: String(message || '').slice(0, cfg.maxNotification),
+    // 批7-E：级别入账本，离线补发（GET /v1/heartbeat/pending）随条目下发，补发不降级为 toast
+    notifyLevel: NOTIFY_LEVELS.includes(notifyLevel) ? notifyLevel : 'toast',
     timestamp: new Date().toISOString(),
   }].slice(-cfg.proactiveLogCap);
 }
@@ -1032,11 +1484,16 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
     await fsp.mkdir(cfg.stateDir, { recursive: true }); const lock = path.join(cfg.stateDir, `.${name}.run.lock`); await fsp.appendFile(lock, ''); release = await lockfile.lock(lock, { retries: 0, stale: cfg.maxRun * 1000, realpath: false });
     // 批6-D 悄悄话沉淀：tick 内优先检查缓冲，独立于主动消息投递，失败不阻断心跳
     try { await flushWhisperSediment(name); } catch (flushErr) { console.error(`[AgentHeartbeat] flushWhisperSediment failed (non-fatal):`, flushErr); }
+    // 批 07-c：tick 内低概率生成念想种子（概率×冷却×cap 三重门；手动触发/重试不生成，失败静默不阻断）
+    if (reason === 'tick') {
+      try { await maybeGenerateSeed(name); } catch (seedErr) { console.error(`[AgentHeartbeat] maybeGenerateSeed failed (non-fatal):`, seedErr); }
+    }
     if (state.pendingDelivery?.message) {
       try {
         // 批5-D：重试与正常投递同路径（话题注入），不再降级成通知条
-        await pushProactive(name, state.pendingDelivery.message, { scenario: state.pendingDelivery.scenario, runId: state.pendingDelivery.runId });
-        recordProactiveLog(name, { runId: state.pendingDelivery.runId, scenario: state.pendingDelivery.scenario, message: state.pendingDelivery.message });
+        // 批7-E：重试沿用首次算好的 notifyLevel（pendingDelivery 内暂存）
+        await pushProactive(name, state.pendingDelivery.message, { scenario: state.pendingDelivery.scenario, runId: state.pendingDelivery.runId, notifyLevel: state.pendingDelivery.notifyLevel });
+        recordProactiveLog(name, { runId: state.pendingDelivery.runId, scenario: state.pendingDelivery.scenario, message: state.pendingDelivery.message, notifyLevel: state.pendingDelivery.notifyLevel });
       } catch (error) {
         error.deliveryFailure = true;
         throw error;
@@ -1052,7 +1509,9 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
     } else {
       // 事件驱动：评估命中哪类主动场景；未命中则静默（心跳本分就是不在不该打扰时打扰）
       // 手动触发（force=true）强制走 spontaneous，保证立即巡检必有输出。
-      const event = evaluateEvents({ name, state, now: Date.now(), force });
+      // 批 07：runRng 为本次 run 的真随机源（混沌抽签/动作抽签/种子骰共用，测试可注入）
+      const runRng = Math.random;
+      const event = await evaluateEvents({ name, state, now: Date.now(), force, rng: runRng });
       if (!event.scenario) {
         state.lastStatus = 'ok_noop';
         state.lastSummary = '';
@@ -1060,7 +1519,7 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
         stClosed();
       } else {
         const { scenario, reason, context } = event;
-        const result = await deliverProactive({ name, scenario, context, runId });
+        const result = await deliverProactive({ name, scenario, context, runId, rng: runRng });
         const text = result.text;
         state.lastSummary = text;
         if (isOkNoop(text)) {
@@ -1073,14 +1532,19 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
           stClosed();
         } else {
           const message = trim(text, cfg.maxNotification);
+          // 批7-E：按场景算通知级别；批 06：心流在场一律压成 silent；批 07：动作调制（presence_quip→silent 等）
+          const notifyLevel = notifyLevelFor(scenario, {
+            inDeepFlow: !!(context.presence && context.presence.flowState === 'deep_flow'),
+            action: result.action,
+          });
           try {
-            await pushProactive(name, message, { scenario, runId });
+            await pushProactive(name, message, { scenario, runId, notifyLevel });
           } catch (error) {
-            state.pendingDelivery = { message, hash: hash(text), scenario, runId, failedAt: new Date().toISOString() };
+            state.pendingDelivery = { message, hash: hash(text), scenario, runId, notifyLevel, failedAt: new Date().toISOString() };
             error.deliveryFailure = true;
             throw error;
           }
-          recordProactiveLog(name, { runId, scenario, message });
+          recordProactiveLog(name, { runId, scenario, message, notifyLevel });
           const now = Date.now();
           state.lastNotificationHash = hash(text);
           state.lastNotificationAt = new Date(now).toISOString();
@@ -1132,7 +1596,15 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
 }
 async function reloadConfig() { for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); readPluginConfig(); for (const name of Object.keys(cfg.agents)) { await loadState(name); const s = stateFor(name); const due = s.nextDueAt ? new Date(s.nextDueAt).getTime() : 0; schedule(name, due ? Math.max(0, due - Date.now()) : cfg.tickMinutes * 60000); scheduleTick(name, cfg.tickMinutes * 60000); } return getStatus(); }
 function getStatus() { return { enabled: cfg.enabled, agents: Object.keys(cfg.agents).map(name => ({ name, config: cfg.agents[name], ...stateFor(name), running: running.has(name) })) }; }
-async function initialize(config = {}, dependencies = {}) { deps = dependencies; injectedConfig = config; await reloadConfig();
+async function initialize(config = {}, dependencies = {}) { deps = dependencies; injectedConfig = config;
+  // 批 06：用户在场探针默认依赖注入（deps.userPresence 未提供时用 modules/userPresence，
+  // 插件级 config.env 优先于进程 env 作为配置源——与心跳自身的 e() 解析一致）
+  try {
+    const userPresence = require('../../modules/userPresence');
+    deps = { userPresence, ...dependencies };
+    userPresence.setEnvSource(config);
+  } catch (_) { /* 模块缺失时心跳照常，presence 视为不可用 */ }
+  await reloadConfig();
   // 诊断日志：让初始化结果可见（此前静默，导致无法判断心跳是否挂载）
   const agentSummary = Object.keys(cfg.agents).map(n => {
     const s = stateFor(n); const a = cfg.agents[n];
@@ -1183,6 +1655,14 @@ const SCENARIO_ENV_KEYS = {
   moodBrightEnabled: 'HEARTBEAT_MOODBRIGHT_ENABLED',
   memoryFolder: 'HEARTBEAT_MEMORY_FOLDER',
   memoryBudgetMs: 'HEARTBEAT_MEMORY_BUDGET_MS',
+  presenceEnabled: 'HEARTBEAT_PRESENCE_ENABLED',
+  chaosEnabled: 'HEARTBEAT_CHAOS_ENABLED',
+  chaosNoveltyWindowMin: 'HEARTBEAT_CHAOS_NOVELTY_WINDOW_MIN',
+  chaosWeights: 'HEARTBEAT_CHAOS_WEIGHTS',
+  seedEnabled: 'HEARTBEAT_SEED_ENABLED',
+  seedProbability: 'HEARTBEAT_SEED_PROBABILITY',
+  seedCooldownMin: 'HEARTBEAT_SEED_COOLDOWN_MIN',
+  seedCap: 'HEARTBEAT_SEED_CAP',
 };
 const ENV_TO_SCENARIO = Object.fromEntries(Object.entries(SCENARIO_ENV_KEYS).map(([k, v]) => [v, k]));
 function boolFromEnv(v, fallback) { return String(v ?? '').toLowerCase() === 'true' ? true : String(v ?? '').toLowerCase() === 'false' ? false : fallback; }
@@ -1210,6 +1690,14 @@ function getScenarioConfig() {
     moodBrightEnabled: cfg.moodBrightEnabled,
     memoryFolder: cfg.memoryFolder,
     memoryBudgetMs: cfg.memoryBudgetMs,
+    presenceEnabled: cfg.presenceEnabled,
+    chaosEnabled: cfg.chaosEnabled,
+    chaosNoveltyWindowMin: cfg.chaosNoveltyWindowMin,
+    chaosWeights: cfg.chaosWeights,
+    seedEnabled: cfg.seedEnabled,
+    seedProbability: cfg.seedProbability,
+    seedCooldownMin: cfg.seedCooldownMin,
+    seedCap: cfg.seedCap,
   };
 }
 
@@ -1230,6 +1718,8 @@ async function setScenarioConfig(patch = {}) {
     if (Object.prototype.hasOwnProperty.call(patch, k)) pending.set(v, patch[k]);
   }
   const applied = new Set();
+  // 批 07：chaosWeights 是 JSON 对象，序列化须 stringify，不能裸 String()（会变 [object Object]）
+  const serializeEnvValue = v => typeof v === 'boolean' ? String(v) : (v && typeof v === 'object' ? JSON.stringify(v) : v);
   for (const line of lines) {
     const trimmed = line.trim();
     const idx = trimmed.indexOf('=');
@@ -1237,14 +1727,14 @@ async function setScenarioConfig(patch = {}) {
     const key = trimmed.slice(0, idx).trim();
     if (pending.has(key)) {
       const v = pending.get(key);
-      out.push(`${key}=${typeof v === 'boolean' ? String(v) : v}`);
+      out.push(`${key}=${serializeEnvValue(v)}`);
       applied.add(key);
     } else {
       out.push(line);
     }
   }
   for (const [key, v] of pending) {
-    if (!applied.has(key)) out.push(`${key}=${typeof v === 'boolean' ? String(v) : v}`);
+    if (!applied.has(key)) out.push(`${key}=${serializeEnvValue(v)}`);
   }
   const tmp = `${envFile}.tmp-${process.pid}`;
   await fsp.mkdir(path.dirname(envFile), { recursive: true });
@@ -1252,7 +1742,7 @@ async function setScenarioConfig(patch = {}) {
   await fsp.rename(tmp, envFile);
   // 把补丁同步进 injectedConfig（插件级 config.env 的注入源），reloadConfig 即读到新值；
   // 不依赖 pluginManager 的重新加载时机。
-  for (const [k, v] of pending) injectedConfig[k] = typeof v === 'boolean' ? String(v) : v;
+  for (const [k, v] of pending) injectedConfig[k] = typeof v === 'boolean' ? String(v) : (v && typeof v === 'object' ? JSON.stringify(v) : v);
   await reloadConfig();
   return getScenarioConfig();
 }
@@ -1268,8 +1758,10 @@ module.exports = {
   getPendingSince, onProactiveReply,
   getScenarioConfig, setScenarioConfig,
   appendWhisperTranscript,
-  _test: { normalizeAgent, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, pushProactive, evaluateEvents, buildScenarioPrompt, parseTimeNodes, minutesAgoLabel, openHerSnapshotFull, shadowFor, recordProactiveLog, getPendingSince, nextProactiveSeq, onProactiveReply, fetchMemoryBlock, evaluateBreaker, resetBreaker, run,
+  _test: { normalizeAgent, inActive, nextActive, isValidAgentName, isOkNoop, moodBriefForAgent, moodGatedInterval, pushToFrontend, pushProactive, notifyLevelFor, evaluateEvents, buildScenarioPrompt, parseTimeNodes, minutesAgoLabel, openHerSnapshotFull, shadowFor, recordProactiveLog, getPendingSince, nextProactiveSeq, onProactiveReply, fetchMemoryBlock, evaluateBreaker, resetBreaker, run, getPresenceLine, probePresenceFor,
+    // 批 07 混沌能动性
+    weightedPick, pickAction, freshnessMultiplier, moodChaosMultiplier, collectCandidates, maybeGenerateSeed, consumeSeed, loadSeedBook, saveSeedBook, parseChaosWeights, deliverProactive, ACTIONS, CHAOS_BASE_WEIGHTS, ACTION_PROMPTS,
     // 测试隔离床：清空跨测试共享的单例状态，避免环境污染导致 mock 断言串味
-    resetTestHarness: () => { states.clear(); running.clear(); queued.clear(); for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); stopping = false; },
+    resetTestHarness: () => { states.clear(); running.clear(); queued.clear(); seedBooks.clear(); for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); stopping = false; },
     setStateForTest: (name, state) => { states.set(name, state); }, getStateForTest: name => states.get(name) || null, setCfgForTest: patch => { Object.assign(cfg, patch || {}); }, setDepsForTest: d => { deps = d || {}; } }
 };

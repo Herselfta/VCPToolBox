@@ -6,7 +6,7 @@ const os = require('os');
 const { _test } = require('./AgentHeartbeat');
 const hb = require('./AgentHeartbeat');
 
-test('agent config clamps intervals and blocks recursive tools', () => {
+test('agent config clamps intervals and blocks recursive tools', async () => {
   const low = _test.normalizeAgent({ intervalMinutes: 1, allowedTools: ['AgentAssistant', 'AgentHeartbeat', 'AgentMessage', 'DailyNoteQuery'] });
   const high = _test.normalizeAgent({ intervalMinutes: 9999 });
   assert.equal(low.intervalMinutes, 5);
@@ -14,14 +14,14 @@ test('agent config clamps intervals and blocks recursive tools', () => {
   assert.deepEqual(low.allowedTools, ['DailyNoteQuery']);
 });
 
-test('overnight active windows are supported', () => {
+test('overnight active windows are supported', async () => {
   const agent = { activeHours: { start: '23:00', end: '07:00', timezone: 'UTC' } };
   assert.equal(_test.inActive(agent, new Date('2026-07-23T01:00:00Z')), true);
   assert.equal(_test.inActive(agent, new Date('2026-07-23T12:00:00Z')), false);
   assert.equal(_test.nextActive(agent, new Date('2026-07-23T12:00:00Z')).toISOString(), '2026-07-23T23:00:00.000Z');
 });
 
-test('agent names allow chineseName shapes and reject path traversal', () => {
+test('agent names allow chineseName shapes and reject path traversal', async () => {
   assert.equal(_test.isValidAgentName('I.R.I.S.'), true);
   assert.equal(_test.isValidAgentName('小爱'), true);
   assert.equal(_test.isValidAgentName('YourAgentName'), true);
@@ -33,13 +33,13 @@ test('agent names allow chineseName shapes and reject path traversal', () => {
   assert.equal(_test.isValidAgentName('..'), false);
 });
 
-test('normalizeAgent clamps maxNotificationsPerRun and filters recursive tools', () => {
+test('normalizeAgent clamps maxNotificationsPerRun and filters recursive tools', async () => {
   const a = _test.normalizeAgent({ intervalMinutes: 30, maxNotificationsPerRun: 99, allowedTools: ['DailyNoteQuery'] }, 'I.R.I.S.');
   assert.equal(a.maxNotificationsPerRun, 10);
   assert.deepEqual(a.allowedTools, ['DailyNoteQuery']);
 });
 
-test('HEARTBEAT_OK noise suppression tolerates trailing narrative', () => {
+test('HEARTBEAT_OK noise suppression tolerates trailing narrative', async () => {
   assert.equal(_test.isOkNoop('HEARTBEAT_OK'), true);
   assert.equal(_test.isOkNoop('```HEARTBEAT_OK```'), true);
   assert.equal(_test.isOkNoop('DailyNoteSearcher 调用成功；DailyNoteSearcher 调用成功。\nHEARTBEAT_OK'), true);
@@ -49,7 +49,7 @@ test('HEARTBEAT_OK noise suppression tolerates trailing narrative', () => {
   assert.equal(_test.isOkNoop('DailyNoteSearcher 服务未启动，无法完成心跳检查。'), false);
 });
 
-test('HEARTBEAT_OK at end is silenced even with preceding narration', () => {
+test('HEARTBEAT_OK at end is silenced even with preceding narration', async () => {
   const detailed = '好的，主人。我将立即执行心跳清单检查。\n首先搜索逾期任务。\nDailyNoteSearcher 调用成功；DailyNoteSearcher 调用成功。\nHEARTBEAT_OK';
   assert.equal(_test.isOkNoop(detailed), true);
 });
@@ -81,12 +81,12 @@ function mockOpenHer(overrides = {}) {
   };
 }
 
-test('moodBriefForAgent degrades to empty when OpenHerPersona missing', () => {
+test('moodBriefForAgent degrades to empty when OpenHerPersona missing', async () => {
   _test.setDepsForTest({});
   assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
 });
 
-test('moodBriefForAgent degrades to empty when disabled or never observed', () => {
+test('moodBriefForAgent degrades to empty when disabled or never observed', async () => {
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHer({ enabled: false }) } });
   assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
   const zero = { processToolCall: () => ({ status: 'success', enabled: true, state: { mood: { observationCount: 0 } } }) };
@@ -94,7 +94,7 @@ test('moodBriefForAgent degrades to empty when disabled or never observed', () =
   assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
 });
 
-test('moodBriefForAgent produces a Chinese mood brief paragraph', () => {
+test('moodBriefForAgent produces a Chinese mood brief paragraph', async () => {
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHer() } });
   const brief = _test.moodBriefForAgent('I.R.I.S.');
   assert.ok(brief.includes('当前心理相位：明亮跃动 / 热情点燃'), brief);
@@ -103,7 +103,7 @@ test('moodBriefForAgent produces a Chinese mood brief paragraph', () => {
   _test.setDepsForTest({});
 });
 
-test('moodBriefForAgent never throws on a throwing OpenHerPersona', () => {
+test('moodBriefForAgent never throws on a throwing OpenHerPersona', async () => {
   const throwing = { processToolCall: () => { throw new Error('db locked'); } };
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => throwing } });
   assert.equal(_test.moodBriefForAgent('I.R.I.S.'), '');
@@ -115,13 +115,13 @@ function mockOpenHerWithMood(mood) {
   return { processToolCall: () => ({ status: 'success', enabled: true, state: { mood: { observationCount: 5, ...mood } } }) };
 }
 
-test('moodGatedInterval returns base when snapshot unavailable', () => {
+test('moodGatedInterval returns base when snapshot unavailable', async () => {
   _test.setDepsForTest({});
   assert.equal(_test.moodGatedInterval('I.R.I.S.', 30), 30);
   _test.setDepsForTest({});
 });
 
-test('moodGatedInterval shrinks interval for high-drive + high-arousal', () => {
+test('moodGatedInterval shrinks interval for high-drive + high-arousal', async () => {
   const mood = { arousal: 0.72, label: '慵懒沉陷', expression: { drive: { primaryDrive: { value: 0.66 } } } };
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
   // 30 * 0.6 = 18
@@ -129,7 +129,7 @@ test('moodGatedInterval shrinks interval for high-drive + high-arousal', () => {
   _test.setDepsForTest({});
 });
 
-test('moodGatedInterval shrinks further for 探求炽热 label', () => {
+test('moodGatedInterval shrinks further for 探求炽热 label', async () => {
   const mood = { arousal: 0.4, label: '探求炽热', expression: { drive: { primaryDrive: { value: 0.3 } } } };
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
   // 30 * 0.5 = 15
@@ -137,7 +137,7 @@ test('moodGatedInterval shrinks further for 探求炽热 label', () => {
   _test.setDepsForTest({});
 });
 
-test('moodGatedInterval expands interval for 封冻结壳 label', () => {
+test('moodGatedInterval expands interval for 封冻结壳 label', async () => {
   const mood = { arousal: 0.1, label: '封冻结壳', expression: { drive: { primaryDrive: { value: 0.05 } } } };
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
   // 30 * 1.5 = 45
@@ -145,14 +145,14 @@ test('moodGatedInterval expands interval for 封冻结壳 label', () => {
   _test.setDepsForTest({});
 });
 
-test('moodGatedInterval keeps baseline for neutral mood', () => {
+test('moodGatedInterval keeps baseline for neutral mood', async () => {
   const mood = { arousal: 0.4, label: '平静观测', expression: { drive: { primaryDrive: { value: 0.4 } } } };
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
   assert.equal(_test.moodGatedInterval('I.R.I.S.', 30), 30);
   _test.setDepsForTest({});
 });
 
-test('moodGatedInterval clamps to 5min floor', () => {
+test('moodGatedInterval clamps to 5min floor', async () => {
   const mood = { arousal: 0.9, label: '探求炽热', expression: { drive: { primaryDrive: { value: 0.9 } } } };
   _test.setDepsForTest({ pluginManager: { getServiceModule: () => mockOpenHerWithMood(mood) } });
   // 8 * 0.5 = 4 → clamped to 5
@@ -160,7 +160,7 @@ test('moodGatedInterval clamps to 5min floor', () => {
   _test.setDepsForTest({});
 });
 
-test('pushToFrontend broadcasts agent_active_message to VCPLog when wss available', () => {
+test('pushToFrontend broadcasts agent_active_message to VCPLog when wss available', async () => {
   let broadcasted = null;
   const wss = { broadcast: (payload, target) => { broadcasted = { payload, target }; } };
   const pm = { webSocketServer: wss, processToolCall: () => { throw new Error('should not call AgentMessage'); } };
@@ -176,7 +176,7 @@ test('pushToFrontend broadcasts agent_active_message to VCPLog when wss availabl
   _test.setDepsForTest({});
 });
 
-test('pushToFrontend falls back to AgentMessage plugin when no wss', () => {
+test('pushToFrontend falls back to AgentMessage plugin when no wss', async () => {
   let calledArgs = null;
   const pm = { webSocketServer: null, processToolCall: (n, args) => { calledArgs = { n, args }; return { status: 'success' }; } };
   _test.setDepsForTest({ pluginManager: pm });
@@ -187,7 +187,7 @@ test('pushToFrontend falls back to AgentMessage plugin when no wss', () => {
   _test.setDepsForTest({});
 });
 
-test('pushToFrontend never throws when neither wss nor AgentMessage reachable', () => {
+test('pushToFrontend never throws when neither wss nor AgentMessage reachable', async () => {
   _test.setDepsForTest({});
   let threw = null;
   try { _test.pushToFrontend('I.R.I.S.', 'msg'); } catch (e) { threw = e; }
@@ -195,7 +195,7 @@ test('pushToFrontend never throws when neither wss nor AgentMessage reachable', 
   _test.setDepsForTest({});
 });
 
-test('pushProactive broadcasts agent_proactive_message when wss available', () => {
+test('pushProactive broadcasts agent_proactive_message when wss available', async () => {
   let broadcasted = null;
   const wss = { broadcast: (payload, target) => { broadcasted = { payload, target }; } };
   const pm = { webSocketServer: wss, processToolCall: () => { throw new Error('should not call AgentMessage'); } };
@@ -213,7 +213,7 @@ test('pushProactive broadcasts agent_proactive_message when wss available', () =
   _test.setDepsForTest({});
 });
 
-test('pushProactive defaults scenario to "proactive"', () => {
+test('pushProactive defaults scenario to "proactive"', async () => {
   let broadcasted = null;
   const pm = { webSocketServer: { broadcast: (payload, target) => { broadcasted = { payload, target }; } } };
   _test.setDepsForTest({ pluginManager: pm });
@@ -223,7 +223,7 @@ test('pushProactive defaults scenario to "proactive"', () => {
   _test.setDepsForTest({});
 });
 
-test('pushProactive falls back to agent_active_message when no wss', () => {
+test('pushProactive falls back to agent_active_message when no wss', async () => {
   let calledArgs = null;
   const pm = { webSocketServer: null, processToolCall: (n, args) => { calledArgs = { n, args }; return { status: 'success' }; } };
   _test.setDepsForTest({ pluginManager: pm });
@@ -232,6 +232,77 @@ test('pushProactive falls back to agent_active_message when no wss', () => {
   assert.equal(calledArgs.args.Maid, 'I.R.I.S.');
   assert.equal(calledArgs.args.message, 'fallback proactive');
   _test.setDepsForTest({});
+});
+
+// === 批7-E：通知级别契约（notifyLevel）===
+
+test('notifyLevelFor maps scenarios per decision-4 defaults', async () => {
+  assert.equal(_test.notifyLevelFor('mood_shift'), 'silent');      // 关怀式低打扰
+  assert.equal(_test.notifyLevelFor('time_node'), 'toast');
+  assert.equal(_test.notifyLevelFor('idle_nudge'), 'toast');
+  assert.equal(_test.notifyLevelFor('reply_followup'), 'toast');
+  assert.equal(_test.notifyLevelFor('spontaneous'), 'toast_sound'); // playful 带轻响
+});
+
+test('notifyLevelFor falls back to toast for unknown scenario', async () => {
+  assert.equal(_test.notifyLevelFor('never_heard_of_it'), 'toast');
+  assert.equal(_test.notifyLevelFor(undefined), 'toast');
+});
+
+test('notifyLevelFor forces silent in deep flow regardless of scenario', async () => {
+  // 06 心流覆盖优先级最高：再 playful 也不许出声
+  assert.equal(_test.notifyLevelFor('spontaneous', { inDeepFlow: true }), 'silent');
+  assert.equal(_test.notifyLevelFor('time_node', { inDeepFlow: true }), 'silent');
+});
+
+test('notifyLevelFor action modulation overrides scenario base level (07)', async () => {
+  // 批 07：动作调制优先于场景基础级别；presence_quip 贴情境只进话题不弹窗
+  assert.equal(_test.notifyLevelFor('idle_nudge', { action: 'presence_quip' }), 'silent');
+  assert.equal(_test.notifyLevelFor('idle_nudge', { action: 'playful_challenge' }), 'toast_sound');
+  assert.equal(_test.notifyLevelFor('spontaneous', { action: 'memory_callback' }), 'toast');
+  // 心流优先级仍高于动作调制
+  assert.equal(_test.notifyLevelFor('idle_nudge', { inDeepFlow: true, action: 'playful_challenge' }), 'silent');
+  // 无动作 / 未知动作 → 场景基础级别
+  assert.equal(_test.notifyLevelFor('idle_nudge', { action: 'curious_question' }), 'toast');
+  assert.equal(_test.notifyLevelFor('idle_nudge', {}), 'toast');
+});
+
+test('pushProactive carries explicit notifyLevel in payload', async () => {
+  let broadcasted = null;
+  const pm = { webSocketServer: { broadcast: (payload) => { broadcasted = payload; } } };
+  _test.setDepsForTest({ pluginManager: pm });
+  _test.pushProactive('I.R.I.S.', 'hi', { scenario: 'mood_shift', runId: 'hb-1', notifyLevel: 'silent' });
+  assert.equal(broadcasted.data.notifyLevel, 'silent');
+  _test.setDepsForTest({});
+});
+
+test('pushProactive defaults notifyLevel to toast when absent or invalid', async () => {
+  let broadcasted = null;
+  const pm = { webSocketServer: { broadcast: (payload) => { broadcasted = payload; } } };
+  _test.setDepsForTest({ pluginManager: pm });
+  _test.pushProactive('I.R.I.S.', 'hi', { scenario: 'idle_nudge' });
+  assert.equal(broadcasted.data.notifyLevel, 'toast');
+  _test.pushProactive('I.R.I.S.', 'hi', { scenario: 'idle_nudge', notifyLevel: 'nuclear_blast' });
+  assert.equal(broadcasted.data.notifyLevel, 'toast'); // 非法级别回退，不让坏值穿透前端
+  _test.setDepsForTest({});
+});
+
+test('recordProactiveLog stores notifyLevel for offline catch-up', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-nl-'));
+  _test.setCfgForTest({ stateDir: tmpDir, proactiveLogCap: 10, agents: { 'I.R.I.S.': { enabled: true } } });
+  _test.setStateForTest('I.R.I.S.', { agentName: 'I.R.I.S.', proactiveLog: [] });
+  try {
+    _test.recordProactiveLog('I.R.I.S.', { runId: 'hb-nl-1', scenario: 'mood_shift', message: '关怀', notifyLevel: 'silent' });
+    const pending = _test.getPendingSince(0);
+    assert.equal(pending.entries.length, 1);
+    assert.equal(pending.entries[0].notifyLevel, 'silent'); // 离线补发不降级为 toast
+    _test.recordProactiveLog('I.R.I.S.', { runId: 'hb-nl-2', scenario: 'x', message: 'm' });
+    const later = _test.getPendingSince(pending.latestSeq);
+    assert.equal(later.entries.length, 1);
+    assert.equal(later.entries[0].notifyLevel, 'toast'); // 缺省兜底
+  } finally {
+    _test.resetTestHarness();
+  }
 });
 
 // === 批3：事件驱动场景引擎测试 ===
@@ -246,7 +317,7 @@ function baseState(overrides = {}) {
   };
 }
 
-test('parseTimeNodes parses HH:mm=label list sorted by minutes', () => {
+test('parseTimeNodes parses HH:mm=label list sorted by minutes', async () => {
   const nodes = _test.parseTimeNodes('23:00=深夜,08:30=早安,12:30=午间');
   assert.equal(nodes.length, 3);
   assert.equal(nodes[0].label, '早安');
@@ -255,22 +326,22 @@ test('parseTimeNodes parses HH:mm=label list sorted by minutes', () => {
   assert.equal(nodes[2].minutes, 1380);
 });
 
-test('parseTimeNodes skips malformed entries', () => {
+test('parseTimeNodes skips malformed entries', async () => {
   const nodes = _test.parseTimeNodes('08:30=早安,xx=yy,25:99=bad,,=x');
   assert.equal(nodes.length, 1);
   assert.equal(nodes[0].label, '早安');
 });
 
-test('minutesAgoLabel formats durations', () => {
+test('minutesAgoLabel formats durations', async () => {
   assert.equal(_test.minutesAgoLabel(30 * 60000), '30 分钟');
   assert.equal(_test.minutesAgoLabel(90 * 60000), '1 小时 30 分钟');
   assert.equal(_test.minutesAgoLabel(120 * 60000), '2 小时');
   assert.equal(_test.minutesAgoLabel(0), '0 分钟');
 });
 
-test('evaluateEvents returns no_event when proactive disabled', () => {
+test('evaluateEvents returns no_event when proactive disabled', async () => {
   const saved = module._test_proactive; // noop
-  const res = _test.evaluateEvents({ name: 'I.R.I.S.', state: baseState(), now: Date.now(), override: { force: false } });
+  const res = await _test.evaluateEvents({ name: 'I.R.I.S.', state: baseState(), now: Date.now(), override: { force: false } });
   // cfg.proactiveEnabled defaults true via DEFAULTS; can't easily disable without readPluginConfig.
   // Instead assert shape.
   assert.ok('scenario' in res);
@@ -278,10 +349,10 @@ test('evaluateEvents returns no_event when proactive disabled', () => {
   assert.ok('context' in res);
 });
 
-test('evaluateEvents fires idle_nudge when user idle beyond threshold', () => {
+test('evaluateEvents fires idle_nudge when user idle beyond threshold', async () => {
   const now = Date.now();
   const state = baseState();
-  const res = _test.evaluateEvents({
+  const res = await _test.evaluateEvents({
     name: 'I.R.I.S.', state, now,
     override: { shadow: { lastActivity: now - 100 * 60000, digest: '用户: 你好\nI.R.I.S.: 嗯哼' } },
   });
@@ -290,18 +361,18 @@ test('evaluateEvents fires idle_nudge when user idle beyond threshold', () => {
   assert.ok(res.context.idleMin >= 90);
 });
 
-test('evaluateEvents does NOT fire idle_nudge when user recently active', () => {
+test('evaluateEvents does NOT fire idle_nudge when user recently active', async () => {
   const now = Date.now();
-  const res = _test.evaluateEvents({
+  const res = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now,
     override: { shadow: { lastActivity: now - 10 * 60000, digest: '' } },
   });
   assert.notEqual(res.scenario, 'idle_nudge');
 });
 
-test('evaluateEvents fires time_node inside 30min window', () => {
+test('evaluateEvents fires time_node inside 30min window', async () => {
   // 08:30=早安 → 510min；测试在 08:40（520min）
-  const res = _test.evaluateEvents({
+  const res = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now: Date.now(),
     override: { zoneMinutes: 520, shadow: { lastActivity: Date.now() - 5 * 60000, digest: '' } },
   });
@@ -309,18 +380,18 @@ test('evaluateEvents fires time_node inside 30min window', () => {
   assert.equal(res.context.node.label, '早安');
 });
 
-test('evaluateEvents does NOT fire time_node outside window', () => {
+test('evaluateEvents does NOT fire time_node outside window', async () => {
   // 中午 12:00 不在任何节点 30min 窗内
-  const res = _test.evaluateEvents({
+  const res = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now: Date.now(),
     override: { zoneMinutes: 720, shadow: { lastActivity: Date.now() - 5 * 60000, digest: '' } },
   });
   assert.notEqual(res.scenario, 'time_node');
 });
 
-test('evaluateEvents fires mood_shift when trajectory shows negative trend + fresh', () => {
+test('evaluateEvents fires mood_shift when trajectory shows negative trend + fresh', async () => {
   const now = Date.now();
-  const res = _test.evaluateEvents({
+  const res = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now,
     override: {
       // zoneMinutes=720（12:00）避开默认 time_node 30min 窗口，否则 time_node 抢先命中
@@ -335,9 +406,9 @@ test('evaluateEvents fires mood_shift when trajectory shows negative trend + fre
   assert.equal(res.scenario, 'mood_shift');
 });
 
-test('evaluateEvents does NOT fire mood_shift when observation stale', () => {
+test('evaluateEvents does NOT fire mood_shift when observation stale', async () => {
   const now = Date.now();
-  const res = _test.evaluateEvents({
+  const res = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now,
     override: {
       shadow: { lastActivity: now - 5 * 60000, digest: '' },
@@ -350,9 +421,9 @@ test('evaluateEvents does NOT fire mood_shift when observation stale', () => {
   assert.notEqual(res.scenario, 'mood_shift');
 });
 
-test('evaluateEvents fires spontaneous when enough silence & user idle', () => {
+test('evaluateEvents fires spontaneous when enough silence & user idle', async () => {
   const now = Date.now();
-  const res = _test.evaluateEvents({
+  const res = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now,
     override: {
       // zoneMinutes=720（12:00）避开默认 time_node 30min 窗口，否则 time_node 抢先命中
@@ -365,41 +436,41 @@ test('evaluateEvents fires spontaneous when enough silence & user idle', () => {
   assert.equal(res.scenario, 'spontaneous');
 });
 
-test('evaluateEvents respects daily cap and min gap', () => {
+test('evaluateEvents respects daily cap and min gap', async () => {
   const now = Date.now();
   // 已达每日上限
-  const capped = _test.evaluateEvents({
+  const capped = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState({ proactiveCountToday: 999, proactiveDay: new Date(now).toDateString() }), now,
     override: { shadow: { lastActivity: now - 200 * 60000, digest: '' } },
   });
   assert.equal(capped.scenario, null);
 
   // 距上次主动太近（< 45min）
-  const gapped = _test.evaluateEvents({
+  const gapped = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState({ lastProactiveAt: now - 10 * 60000 }), now,
     override: { shadow: { lastActivity: now - 200 * 60000, digest: '' } },
   });
   assert.equal(gapped.scenario, null);
 });
 
-test('evaluateEvents respects scenario cooldown (idle_nudge)', () => {
+test('evaluateEvents respects scenario cooldown (idle_nudge)', async () => {
   const now = Date.now();
   // idle_nudge 冷却 180min，30min 前发过 → idle_nudge 不触发
-  let fired = _test.evaluateEvents({
+  let fired = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState({ lastScenarioFiredAt: { idle_nudge: now - 30 * 60000 } }), now,
     override: { zoneMinutes: 720, shadow: { lastActivity: now - 200 * 60000, digest: '' }, disableSpontaneous: true },
   });
   assert.equal(fired.scenario, null);
   // 冷却外的 fallthrough：spontaneous 仍可触发（无冷却 + 用户闲置）
-  fired = _test.evaluateEvents({
+  fired = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState({ lastScenarioFiredAt: { idle_nudge: now - 30 * 60000 } }), now,
     override: { zoneMinutes: 720, shadow: { lastActivity: now - 200 * 60000, digest: '' } },
   });
   assert.equal(fired.scenario, 'spontaneous');
 });
 
-test('buildScenarioPrompt embeds identity, mood, digest, scenario intent', () => {
-  const prompt = _test.buildScenarioPrompt({
+test('buildScenarioPrompt embeds identity, mood, digest, scenario intent', async () => {
+  const prompt = await _test.buildScenarioPrompt({
     name: 'I.R.I.S.', scenario: 'idle_nudge',
     context: { shadow: { digest: '用户: 昨晚聊了吉他\nI.R.I.S.: 想听你弹' }, idleMin: 120 },
     runId: 'hb-x', agent: null,
@@ -407,31 +478,31 @@ test('buildScenarioPrompt embeds identity, mood, digest, scenario intent', () =>
   assert.ok(prompt.includes('你现在就是 I.R.I.S. 本人'));
   assert.ok(prompt.includes('最近你们聊到的内容'));
   assert.ok(prompt.includes('昨晚聊了吉他'));
-  assert.ok(prompt.includes('已经约 2 小时 没动静了'));
+  assert.ok(prompt.includes('已经约 2 小时 没来跟你说话了'));
   assert.ok(prompt.includes('HEARTBEAT_OK'));
   assert.ok(prompt.includes('hb-x'));
 });
 
-test('evaluateEvents forces spontaneous when force=true even with no event', () => {
+test('evaluateEvents forces spontaneous when force=true even with no event', async () => {
   const now = Date.now();
   // 手动触发应跳过事件门控：全部事件禁用 + 冷却中，仍强制 spontaneous
-  const r0 = _test.evaluateEvents({
+  const r0 = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now,
     override: { shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableMoodShift: true, disableSpontaneous: true }
   });
   assert.equal(r0.scenario, null);
-  const r1 = _test.evaluateEvents({ name: 'I.R.I.S.', state: baseState(), now, force: true });
+  const r1 = await _test.evaluateEvents({ name: 'I.R.I.S.', state: baseState(), now, force: true });
   assert.equal(r1.scenario, 'spontaneous');
   assert.equal(r1.reason, 'manual_force');
-  const r2 = _test.evaluateEvents({ name: 'I.R.I.S.', state: baseState(), now, override: { force: true } });
+  const r2 = await _test.evaluateEvents({ name: 'I.R.I.S.', state: baseState(), now, override: { force: true } });
   assert.equal(r2.scenario, 'spontaneous');
 });
 
 // ---- 批5-B：spontaneous userIdle 前置（用户活跃不打扰）----
 
-test('spontaneous does not fire when user is recently active', () => {
+test('spontaneous does not fire when user is recently active', async () => {
   const now = Date.now();
-  const r = _test.evaluateEvents({
+  const r = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState({ lastProactiveAt: null }), now,
     override: { shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableMoodShift: true },
   });
@@ -439,9 +510,9 @@ test('spontaneous does not fire when user is recently active', () => {
   assert.equal(r.reason, 'no_event');
 });
 
-test('spontaneous fires when user has been idle', () => {
+test('spontaneous fires when user has been idle', async () => {
   const now = Date.now();
-  const r = _test.evaluateEvents({
+  const r = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState({ lastProactiveAt: null }), now,
     override: { shadow: { lastActivity: now - 40 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableMoodShift: true },
   });
@@ -450,7 +521,7 @@ test('spontaneous fires when user has been idle', () => {
 
 // ---- 批5-D：主动消息账本（seq 持久化 / cap / getPendingSince）----
 
-test('proactive log: global seq persists, cap trims, getPendingSince filters', () => {
+test('proactive log: global seq persists, cap trims, getPendingSince filters', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-log-'));
   _test.setCfgForTest({ stateDir: tmpDir, proactiveLogCap: 3, agents: { 'I.R.I.S.': { enabled: true } } });
   _test.setStateForTest('I.R.I.S.', { agentName: 'I.R.I.S.', proactiveLog: [] });
@@ -484,7 +555,7 @@ test('proactive log: global seq persists, cap trims, getPendingSince filters', (
 
 // ---- 批7-A：回复闭环（onProactiveReply + reply_followup 场景）----
 
-test('onProactiveReply records reply thread with sourceRunId', () => {
+test('onProactiveReply records reply thread with sourceRunId', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-reply-'));
   _test.setCfgForTest({ stateDir: tmpDir, agents: { 'I.R.I.S.': { enabled: true } } });
   _test.setStateForTest('I.R.I.S.', { agentName: 'I.R.I.S.', proactiveLog: [{ runId: 'hb-src-1', seq: 1, message: '想你了' }] });
@@ -506,14 +577,14 @@ test('onProactiveReply records reply thread with sourceRunId', () => {
   }
 });
 
-test('reply_followup fires when user replied then went quiet', () => {
+test('reply_followup fires when user replied then went quiet', async () => {
   const now = Date.now();
   _test.setCfgForTest({ replyFollowUpEnabled: true, replyFollowUpMinutes: 20 });
   try {
     const state = baseState({
       replyThreads: { 'I.R.I.S.': { repliedAt: now - 30 * 60000, followUpSent: false, sourceRunId: 'hb-1' } },
     });
-    const r = _test.evaluateEvents({
+    const r = await _test.evaluateEvents({
       name: 'I.R.I.S.', state, now,
       override: { mood: null, shadow: { lastActivity: now - 35 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
     });
@@ -523,27 +594,27 @@ test('reply_followup fires when user replied then went quiet', () => {
   }
 });
 
-test('reply_followup respects single-shot lock, due window, and post-reply activity', () => {
+test('reply_followup respects single-shot lock, due window, and post-reply activity', async () => {
   const now = Date.now();
   _test.setCfgForTest({ replyFollowUpEnabled: true, replyFollowUpMinutes: 20 });
   const base = { mood: null, shadow: { lastActivity: null, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true };
   try {
     // followUpSent 已锁定 → 不重复跟进
-    const sent = _test.evaluateEvents({
+    const sent = await _test.evaluateEvents({
       name: 'I.R.I.S.',
       state: baseState({ replyThreads: { 'I.R.I.S.': { repliedAt: now - 30 * 60000, followUpSent: true } } }),
       now, override: base,
     });
     assert.equal(sent.scenario, null);
     // 距回复仅 10 分钟（< 20min 窗口）→ 未到期
-    const early = _test.evaluateEvents({
+    const early = await _test.evaluateEvents({
       name: 'I.R.I.S.',
       state: baseState({ replyThreads: { 'I.R.I.S.': { repliedAt: now - 10 * 60000, followUpSent: false } } }),
       now, override: base,
     });
     assert.equal(early.scenario, null);
     // 回复后用户又活跃了（lastActivity > repliedAt）→ 不打扰
-    const active = _test.evaluateEvents({
+    const active = await _test.evaluateEvents({
       name: 'I.R.I.S.',
       state: baseState({ replyThreads: { 'I.R.I.S.': { repliedAt: now - 30 * 60000, followUpSent: false } } }),
       now, override: { ...base, shadow: { lastActivity: now - 5 * 60000, digest: '' } },
@@ -554,8 +625,8 @@ test('reply_followup respects single-shot lock, due window, and post-reply activ
   }
 });
 
-test('buildScenarioPrompt gives reply_followup thread context', () => {
-  const prompt = _test.buildScenarioPrompt({
+test('buildScenarioPrompt gives reply_followup thread context', async () => {
+  const prompt = await _test.buildScenarioPrompt({
     name: 'I.R.I.S.', scenario: 'reply_followup',
     context: { shadow: { digest: '用户: 在的，刚忙完\nI.R.I.S.: 辛苦啦' }, thread: { repliedAt: Date.now() - 25 * 60000, sourceRunId: 'hb-9' } },
     runId: 'hb-rf', agent: null,
@@ -576,11 +647,11 @@ function brightMoodState(overrides = {}) {
   };
 }
 
-test('mood_bright fires on bright trend when enabled', () => {
+test('mood_bright fires on bright trend when enabled', async () => {
   _test.setCfgForTest({ moodBrightEnabled: true });
   try {
     const now = Date.now();
-    const r = _test.evaluateEvents({
+    const r = await _test.evaluateEvents({
       name: 'I.R.I.S.', state: baseState(), now,
       override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
     });
@@ -591,27 +662,27 @@ test('mood_bright fires on bright trend when enabled', () => {
   }
 });
 
-test('mood_bright disabled by default (no fire)', () => {
+test('mood_bright disabled by default (no fire)', async () => {
   const now = Date.now();
-  const r = _test.evaluateEvents({
+  const r = await _test.evaluateEvents({
     name: 'I.R.I.S.', state: baseState(), now,
     override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
   });
   assert.equal(r.scenario, null);
 });
 
-test('mood_bright shares cooldown pool with mood_shift', () => {
+test('mood_bright shares cooldown pool with mood_shift', async () => {
   _test.setCfgForTest({ moodBrightEnabled: true });
   try {
     const now = Date.now();
     // 30min 前刚发过 mood_shift（冷却 180min）→ mood_bright 被共享冷却拦下
-    const blocked = _test.evaluateEvents({
+    const blocked = await _test.evaluateEvents({
       name: 'I.R.I.S.', state: baseState({ lastScenarioFiredAt: { mood_shift: now - 30 * 60000 } }), now,
       override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
     });
     assert.equal(blocked.scenario, null);
     // 冷却已过（200min 前）→ 放行
-    const allowed = _test.evaluateEvents({
+    const allowed = await _test.evaluateEvents({
       name: 'I.R.I.S.', state: baseState({ lastScenarioFiredAt: { mood_shift: now - 200 * 60000 } }), now,
       override: { mood: brightMoodState(), shadow: { lastActivity: now - 5 * 60000, digest: '' }, disableIdle: true, disableTimeNode: true, disableSpontaneous: true },
     });
@@ -662,8 +733,8 @@ test('fetchMemoryBlock degrades silently: disabled folder / timeout / error', as
   _test.setDepsForTest({});
 });
 
-test('buildScenarioPrompt embeds memory block when provided', () => {
-  const prompt = _test.buildScenarioPrompt({
+test('buildScenarioPrompt embeds memory block when provided', async () => {
+  const prompt = await _test.buildScenarioPrompt({
     name: 'I.R.I.S.', scenario: 'time_node',
     context: { shadow: { digest: '' }, node: { minutes: 510, label: '早安' } },
     runId: 'hb-mem', agent: null,
@@ -861,7 +932,7 @@ test('breaker state persists across saveState (runtime restart keeps it open)', 
   }
 });
 
-test('resetBreaker (enable command path) resets breaker and failure counter', () => {
+test('resetBreaker (enable command path) resets breaker and failure counter', async () => {
   // enable 命令走 resetBreaker(s) + saveState；这里测纯函数本体，避免 processToolCall 触碰真实 config.json / state 目录
   const st = fullState({ consecutiveFailures: 9, breakerState: 'open', breakerOpenedAt: new Date().toISOString(), breakerHalfOpenAt: new Date().toISOString() });
   _test.resetBreaker(st);
@@ -871,7 +942,7 @@ test('resetBreaker (enable command path) resets breaker and failure counter', ()
   assert.equal(st.consecutiveFailures, 0);
 });
 
-test('evaluateBreaker pure-function decisions', () => {
+test('evaluateBreaker pure-function decisions', async () => {
   const fresh = (o) => _test.setStateForTest('I.R.I.S.', fullState(o));
   _test.resetTestHarness();
   _test.setCfgForTest({ breakerCooldown: 5, agents: { 'I.R.I.S.': { enabled: true } } });
@@ -903,5 +974,430 @@ test('evaluateBreaker pure-function decisions', () => {
   } finally {
     _test.resetTestHarness();
     _test.setCfgForTest({ agents: {} });
+  }
+});
+
+// ---- 批 06：用户在场感知（userPresence 集成）----
+
+/** 模拟 presence 对象（与 modules/userPresence ingestRaw 输出同形）。 */
+function presenceFixture(overrides = {}) {
+  return {
+    ok: true, interactive: true, app: 'Code', title: 'heartbeat.js - VS Code',
+    osIdleMs: 500, dwellMs: 60000, flowState: 'present', degraded: false, ts: Date.now(),
+    ...overrides,
+  };
+}
+
+/** 可注入的 userPresence deps（detectEdges 可控；getPresenceSummary 返回固定摘要）。 */
+function presenceDeps(edges = {}) {
+  return {
+    userPresence: {
+      probePresence: async () => presenceFixture(),
+      detectEdges: () => edges,
+      getPresenceSummary: async () => '阿漂正在用 Code（heartbeat.js - VS Code）',
+    },
+  };
+}
+
+function resetPresenceTestEnv() {
+  _test.resetTestHarness();
+  _test.setDepsForTest({});
+  _test.setCfgForTest({ agents: {}, presenceEnabled: false });
+}
+
+test('evaluateEvents suppresses all proactive scenarios in deep_flow', async () => {
+  _test.setCfgForTest({ presenceEnabled: true, agents: {} });
+  _test.setDepsForTest(presenceDeps());
+  const now = Date.now();
+  try {
+    // 200 分钟 chat 空闲本应命中 idle_nudge —— deep_flow 闸门先压掉
+    const r = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: {
+        mood: null,
+        shadow: { lastActivity: now - 200 * 60000, digest: '' },
+        presence: presenceFixture({ flowState: 'deep_flow', dwellMs: 40 * 60000 }),
+      },
+    });
+    assert.equal(r.scenario, null);
+    assert.equal(r.reason, 'presence_deep_flow');
+  } finally {
+    resetPresenceTestEnv();
+  }
+});
+
+test('evaluateEvents idle_nudge: away suppressed, present fires, probe-off unchanged (S3 降级)', async () => {
+  const now = Date.now();
+  const shadow = { lastActivity: now - 200 * 60000, digest: '' };
+  const base = { mood: null, shadow, disableSpontaneous: true, disableTimeNode: true };
+  _test.setCfgForTest({ presenceEnabled: true, agents: {} });
+  _test.setDepsForTest(presenceDeps());
+  try {
+    const away = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: { ...base, presence: presenceFixture({ flowState: 'away', osIdleMs: 900000 }) },
+    });
+    assert.equal(away.scenario, null); // 人离开电脑 → 不 nudge
+    const present = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: { ...base, presence: presenceFixture() },
+    });
+    assert.equal(present.scenario, 'idle_nudge'); // 人在场却没来聊 → 照常 nudge
+    assert.ok(present.context.presence);
+    // 探针关闭 → 原 chat-idle 行为逐测一致（批 06 S3 降级验收）
+    _test.setCfgForTest({ presenceEnabled: false });
+    const legacy = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now, override: base,
+    });
+    assert.equal(legacy.scenario, 'idle_nudge');
+  } finally {
+    resetPresenceTestEnv();
+  }
+});
+
+test('evaluateEvents fires welcome_back on returnedFromAway edge (priority above idle_nudge)', async () => {
+  const now = Date.now();
+  _test.setCfgForTest({ presenceEnabled: true, agents: {} });
+  _test.setDepsForTest({
+    userPresence: {
+      probePresence: async () => presenceFixture({ osIdleMs: 400 }),
+      detectEdges: () => ({ returnedFromAway: true }),
+      getPresenceSummary: async () => '',
+    },
+  });
+  try {
+    // 不给 override.presence → 走真实 probePresenceFor（deps 注入）路径并推进 detectEdges
+    const r = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: { mood: null, shadow: { lastActivity: now - 200 * 60000, digest: '' }, disableTimeNode: true, disableSpontaneous: true },
+    });
+    assert.equal(r.scenario, 'welcome_back'); // 边沿优先于 idle_nudge
+    assert.equal(r.context.awayMs, 400);
+  } finally {
+    resetPresenceTestEnv();
+  }
+});
+
+test('evaluateEvents spontaneous: away suppressed, present fires', async () => {
+  const now = Date.now();
+  const shadow = { lastActivity: now - 3 * 60 * 60000, digest: '' };
+  const base = { mood: null, shadow, disableIdle: true, disableTimeNode: true };
+  _test.setCfgForTest({ presenceEnabled: true, agents: {} });
+  _test.setDepsForTest(presenceDeps());
+  try {
+    const away = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: { ...base, presence: presenceFixture({ flowState: 'away', osIdleMs: 900000 }) },
+    });
+    assert.equal(away.scenario, null);
+    const present = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: { ...base, presence: presenceFixture() },
+    });
+    assert.equal(present.scenario, 'spontaneous');
+  } finally {
+    resetPresenceTestEnv();
+  }
+});
+
+test('buildScenarioPrompt injects presence line and idle_nudge says 人在电脑前', async () => {
+  _test.setCfgForTest({ presenceEnabled: true, agents: {} });
+  _test.setDepsForTest(presenceDeps());
+  try {
+    const prompt = await _test.buildScenarioPrompt({
+      name: 'I.R.I.S.', scenario: 'idle_nudge',
+      context: { shadow: { digest: '' }, idleMin: 120, presence: presenceFixture() },
+      runId: 'hb-p', agent: null,
+    });
+    assert.ok(prompt.includes('他此刻的状态：阿漂正在用 Code（heartbeat.js - VS Code）'));
+    assert.ok(prompt.includes('但他人在电脑前、手边忙着别的'));
+  } finally {
+    resetPresenceTestEnv();
+  }
+});
+
+test('presence helpers degrade to null/empty when disabled, deps missing, or throwing', async () => {
+  try {
+    // 关闭 → null / ''
+    _test.setCfgForTest({ presenceEnabled: false, agents: {} });
+    _test.setDepsForTest(presenceDeps());
+    assert.equal(await _test.probePresenceFor(), null);
+    assert.equal(await _test.getPresenceLine(), '');
+    // 开了但 deps 缺失 → null
+    _test.setCfgForTest({ presenceEnabled: true });
+    _test.setDepsForTest({});
+    assert.equal(await _test.probePresenceFor(), null);
+    assert.equal(await _test.getPresenceLine(), '');
+    // 探针抛错 → null（绝不阻断心跳）
+    _test.setDepsForTest({
+      userPresence: {
+        probePresence: async () => { throw new Error('probe down'); },
+        getPresenceSummary: async () => { throw new Error('summary down'); },
+      },
+    });
+    assert.equal(await _test.probePresenceFor(), null);
+    assert.equal(await _test.getPresenceLine(), '');
+  } finally {
+    resetPresenceTestEnv();
+  }
+});
+
+// ---- 批 07：混沌能动性（加权抽签 + 动作菜单 + 念想种子）----
+
+/** 多候选并存现场：200min chat 空闲（idle_nudge + spontaneous）+ 午前节点窗口（time_node）。 */
+function chaosMultiState() { return baseState(); }
+function chaosMultiOverride(now) {
+  return {
+    mood: null,
+    shadow: { lastActivity: now - 200 * 60000, digest: '' },
+    zoneMinutes: 12 * 60 + 5, // 落进 12:30 午间节点的 30min 窗口前段外——用 08:35 更稳
+  };
+}
+function resetChaosEnv(extraCfg = {}) {
+  _test.resetTestHarness();
+  _test.setDepsForTest({});
+  _test.setCfgForTest(Object.assign({
+    agents: {}, chaosEnabled: true, chaosNoveltyWindowMin: 240, chaosWeights: {},
+    seedEnabled: false, idleEnabled: true, idleThreshold: 90, idleCooldown: 180,
+    timeNodeEnabled: true, timeNodes: '08:30=早安',
+    spontaneousEnabled: true, spontaneousInterval: 240,
+    maxProactivePerDay: 8, minProactiveGap: 45,
+  }, extraCfg));
+}
+
+test('parseChaosWeights: valid JSON filtered to known keys, invalid input → {}', async () => {
+  assert.deepEqual(_test.parseChaosWeights('{"idle_nudge":2,"curious_question":0,"bogus_key":5,"silent":-1}'), { idle_nudge: 2, curious_question: 0 });
+  assert.deepEqual(_test.parseChaosWeights('not json'), {});
+  assert.deepEqual(_test.parseChaosWeights('[1,2]'), {});
+  assert.deepEqual(_test.parseChaosWeights(''), {});
+  assert.deepEqual(_test.parseChaosWeights(null), {});
+  assert.deepEqual(_test.parseChaosWeights('{"silent":9999}'), {}); // >1000 越界
+});
+
+test('weightedPick: distribution follows weights (seeded rng), empty/negative → null', async () => {
+  const entries = [{ key: 'a', weight: 0.25 }, { key: 'b', weight: 0.5 }, { key: 'c', weight: 0.25 }];
+  assert.equal(_test.weightedPick(entries, () => 0.1), 'a'); // r=0.1 < 0.25 → a
+  assert.equal(_test.weightedPick(entries, () => 0.5), 'b'); // r=0.5 落入 [0.25,0.75) → b
+  assert.equal(_test.weightedPick(entries, () => 0.9), 'c'); // r=0.9 落入 [0.75,1) → c
+  assert.equal(_test.weightedPick([], () => 0.5), null);
+  assert.equal(_test.weightedPick([{ key: 'x', weight: 0 }, { key: 'y', weight: -1 }], () => 0.5), null);
+});
+
+test('S1 分布 sanity: chaos distributes across eligible scenarios, no starvation', async () => {
+  resetChaosEnv();
+  const now = Date.now();
+  const counts = {};
+  try {
+    for (let i = 0; i < 300; i++) {
+      // 固定 rng 序列遍历 [0,1)，覆盖全部权重区间
+      const rng = () => i / 300;
+      const r = await _test.evaluateEvents({
+        name: 'I.R.I.S.', state: chaosMultiState(), now,
+        override: { mood: null, shadow: { lastActivity: now - 200 * 60000, digest: '' }, zoneMinutes: 8 * 60 + 35 },
+        rng,
+      });
+      assert.ok(r.scenario, `iteration ${i} should pick a scenario`);
+      counts[r.scenario] = (counts[r.scenario] || 0) + 1;
+    }
+    // 三个够格场景都该分到，且没有单场景霸占（>90%）
+    assert.ok(counts.idle_nudge > 0, 'idle_nudge starved');
+    assert.ok(counts.time_node > 0, 'time_node starved');
+    assert.ok(counts.spontaneous > 0, 'spontaneous starved');
+    for (const [k, v] of Object.entries(counts)) {
+      assert.ok(v < 270, `scenario ${k} hogs the draw (${v}/300)`);
+    }
+  } finally {
+    resetChaosEnv();
+  }
+});
+
+test('S1 新鲜度降权: recently fired scenario is suppressed', async () => {
+  resetChaosEnv();
+  const now = Date.now();
+  try {
+    const state = baseState({ lastScenarioFiredAt: { idle_nudge: now - 190 * 60000 } }); // idle_nudge 冷却(180)刚过
+    const counts = {};
+    for (let i = 0; i < 200; i++) {
+      const rng = () => i / 200;
+      const r = await _test.evaluateEvents({
+        name: 'I.R.I.S.', state, now,
+        override: { mood: null, shadow: { lastActivity: now - 200 * 60000, digest: '' }, zoneMinutes: 8 * 60 + 35, disableTimeNode: true, disableSpontaneous: true },
+        rng,
+      });
+      if (r.scenario) counts[r.scenario] = (counts[r.scenario] || 0) + 1;
+    }
+    // 只剩 idle_nudge 够格（time_node/spontaneous 已禁）——即便降权它仍是唯一候选，必全中
+    assert.equal(counts.idle_nudge, 200);
+    // freshness 乘子本身：刚冷却结束=0.5，窗口外=1.0
+    assert.equal(_test.freshnessMultiplier('idle_nudge', { idle_nudge: now - 250 * 60000 }, now, 240), 1);
+    const m = _test.freshnessMultiplier('idle_nudge', { idle_nudge: now - 190 * 60000 }, now, 240);
+    assert.ok(m > 0.5 && m < 1, `mid-window multiplier should be in (0.5,1), got ${m}`);
+  } finally {
+    resetChaosEnv();
+  }
+});
+
+test('S3 限流不破: chaos obeys daily cap, min gap, cooldown (zero over-firing)', async () => {
+  resetChaosEnv();
+  const now = Date.now();
+  try {
+    // 日上限已满 → chaos 也无事可做
+    const capped = baseState({ proactiveCountToday: 8, proactiveDay: new Date(now).toDateString() });
+    const r1 = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: capped, now,
+      override: { mood: null, shadow: { lastActivity: now - 200 * 60000, digest: '' }, zoneMinutes: 8 * 60 + 35 },
+      rng: () => 0.5,
+    });
+    assert.equal(r1.scenario, null);
+    // 最小间隔未到 → 无事
+    const gapped = baseState({ lastProactiveAt: now - 10 * 60000 });
+    const r2 = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: gapped, now,
+      override: { mood: null, shadow: { lastActivity: now - 200 * 60000, digest: '' }, zoneMinutes: 8 * 60 + 35 },
+      rng: () => 0.5,
+    });
+    assert.equal(r2.scenario, null);
+    // 场景冷却未到 → 该场景不出（唯一候选被冷却拦住 → 整体无事）
+    const cooled = baseState({ lastScenarioFiredAt: { idle_nudge: now - 60 * 60000 } });
+    const r3 = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: cooled, now,
+      override: { mood: null, shadow: { lastActivity: now - 200 * 60000, digest: '' }, zoneMinutes: 8 * 60 + 35, disableTimeNode: true, disableSpontaneous: true },
+      rng: () => 0.5,
+    });
+    assert.equal(r3.scenario, null);
+  } finally {
+    resetChaosEnv();
+  }
+});
+
+test('chaosEnabled=false falls back to waterfall (regression identical)', async () => {
+  resetChaosEnv({ chaosEnabled: false });
+  const now = Date.now();
+  try {
+    const r = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: { mood: null, shadow: { lastActivity: now - 200 * 60000, digest: '' }, zoneMinutes: 8 * 60 + 35 },
+    });
+    // 瀑布顺序：welcome_back(无) → idle_nudge 第一命中即返回，不可能 time_node/spontaneous
+    assert.equal(r.scenario, 'idle_nudge');
+  } finally {
+    resetChaosEnv();
+  }
+});
+
+test('pickAction: eligibility gates and silent fallback', async () => {
+  // presence_quip 无 presence → 不可用；memory_callback 无影子/记忆 → 不可用
+  const picked = new Set();
+  for (let i = 0; i < 200; i++) {
+    picked.add(_test.pickAction('spontaneous', {}, () => i / 200));
+  }
+  assert.ok(!picked.has('presence_quip'), 'presence_quip must be gated without presence');
+  assert.ok(!picked.has('memory_callback'), 'memory_callback must be gated without memory');
+  // presence 在场 → presence_quip 可选
+  const picked2 = new Set();
+  for (let i = 0; i < 200; i++) {
+    picked2.add(_test.pickAction('spontaneous', { presence: { app: 'zen', title: 'x' } }, () => i / 200));
+  }
+  assert.ok(picked2.has('presence_quip'));
+  // 全动作权重为 0 → silent 保底
+  const zeroWeights = {};
+  for (const a of _test.ACTIONS) zeroWeights[a] = 0;
+  assert.equal(_test.pickAction('spontaneous', {}, () => 0.5, null, zeroWeights), 'silent');
+});
+
+test('buildScenarioPrompt injects action block and curiosity seed', async () => {
+  const prompt = await _test.buildScenarioPrompt({
+    name: 'I.R.I.S.', scenario: 'spontaneous',
+    context: { shadow: { digest: '' }, action: 'curious_question', seed: '他上次提的那棵植物后来活下来了吗' },
+    runId: 'hb-act', agent: null,
+  });
+  assert.ok(prompt.includes('【本次的方式】'));
+  assert.ok(prompt.includes('你真正好奇的问题'));
+  assert.ok(prompt.includes('他上次提的那棵植物后来活下来了吗'));
+  // silent 动作不该有方式块（deliverProactive 侧短路，但 prompt 层也要干净）
+  const plain = await _test.buildScenarioPrompt({
+    name: 'I.R.I.S.', scenario: 'spontaneous', context: { shadow: { digest: '' } }, runId: 'hb-x', agent: null,
+  });
+  assert.ok(!plain.includes('【本次的方式】'));
+});
+
+test('curiosity seeds: generate gate (probability/cooldown/cap), consume marks used, persists to state dir', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-seed-'));
+  _test.resetTestHarness();
+  const assistantCalls = [];
+  _test.setCfgForTest({
+    agents: {}, stateDir: tmpDir, seedEnabled: true,
+    seedProbability: 1, seedCooldownMin: 240, seedCap: 2,
+  });
+  _test.setDepsForTest({
+    pluginManager: {
+      getServiceModule: (n) => (n === 'AgentAssistant' ? {
+        processToolCall: async (args) => {
+          assistantCalls.push(args);
+          return { content: [{ type: 'text', text: '想知道他梦里那只猫后来去了哪里' }] };
+        },
+      } : null),
+    },
+  });
+  try {
+    // 1. 首次生成成功（概率=1 必中）并落盘
+    const g1 = await _test.maybeGenerateSeed('I.R.I.S.', { rng: () => 0 });
+    assert.equal(g1.added, true);
+    assert.equal(assistantCalls.length, 1);
+    assert.ok(fs.existsSync(path.join(tmpDir, 'I.R.I.S..curiosity-seeds.json')));
+    // 2. 冷却未到 → 拒绝且不再调 LLM
+    const g2 = await _test.maybeGenerateSeed('I.R.I.S.', { rng: () => 0 });
+    assert.equal(g2.reason, 'seed_cooldown');
+    assert.equal(assistantCalls.length, 1);
+    // 3. SEED_SKIP 不落盘
+    _test.setDepsForTest({
+      pluginManager: {
+        getServiceModule: (n) => (n === 'AgentAssistant' ? {
+          processToolCall: async () => ({ content: [{ type: 'text', text: 'SEED_SKIP' }] }),
+        } : null),
+      },
+    });
+    _test.setCfgForTest({ seedCooldownMin: 0 });
+    const g3 = await _test.maybeGenerateSeed('I.R.I.S.', { rng: () => 0 });
+    assert.equal(g3.reason, 'seed_skip');
+    // 4. consumeSeed 取走并标记 used；再取消耗不到同一条
+    const seed = await _test.consumeSeed('I.R.I.S.');
+    assert.equal(seed.seed, '想知道他梦里那只猫后来去了哪里');
+    const again = await _test.consumeSeed('I.R.I.S.');
+    assert.equal(again, null);
+    // 5. cap：满账本拒绝生成
+    const book = await _test.loadSeedBook('I.R.I.S.');
+    book.seeds = [{ seed: 'a', createdAt: 1, sourceContext: '', used: false }, { seed: 'b', createdAt: 2, sourceContext: '', used: false }];
+    _test.setCfgForTest({ seedCooldownMin: 0 });
+    const g4 = await _test.maybeGenerateSeed('I.R.I.S.', { rng: () => 0 });
+    assert.equal(g4.reason, 'seed_cap_full');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    _test.resetTestHarness();
+    _test.setCfgForTest({ agents: {} });
+  }
+});
+
+test('chaos silent action short-circuits to HEARTBEAT_OK in deliverProactive', async () => {
+  resetChaosEnv({ chaosEnabled: true });
+  let assistantCalled = false;
+  _test.setDepsForTest({
+    pluginManager: {
+      getServiceModule: (n) => (n === 'AgentAssistant' ? {
+        processToolCall: async () => { assistantCalled = true; return { content: [{ type: 'text', text: '不该看到这句' }] }; },
+      } : null),
+    },
+  });
+  try {
+    // 全动作权重 0 → pickAction 保底 silent → deliverProactive 短路，零 LLM 调用
+    const zeroWeights = {};
+    for (const a of _test.ACTIONS) zeroWeights[a] = 0;
+    _test.setCfgForTest({ chaosWeights: zeroWeights, agents: { 'I.R.I.S.': { enabled: true } } });
+    const r = await _test.deliverProactive({ name: 'I.R.I.S.', scenario: 'idle_nudge', context: { shadow: { digest: '' } }, runId: 'hb-silent' });
+    assert.equal(r.action, 'silent');
+    assert.equal(r.text, 'HEARTBEAT_OK');
+    assert.equal(assistantCalled, false, 'silent must not invoke the model');
+  } finally {
+    resetChaosEnv();
   }
 });
