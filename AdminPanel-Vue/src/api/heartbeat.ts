@@ -82,6 +82,9 @@ export interface ScenarioConfig {
   seedProbability: number
   seedCooldownMin: number
   seedCap: number
+  // 批 08 通知设置面：场景/动作 → 通知级别映射。动作表值可为 null = 跟随场景级别。
+  scenarioNotifyLevel: Record<string, string>
+  actionNotifyLevel: Record<string, string | null>
 }
 
 /** 主动消息账本条目（离线补发用，随 status 端点透传）。 */

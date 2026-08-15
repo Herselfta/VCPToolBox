@@ -167,7 +167,10 @@ const SEED_GEN_PROMPT = '你正在独处走神。结合你们最近聊到的、�
 // 塞进 pushProactive 载荷 data.notifyLevel，VCPChat 主进程渲染。未知/缺省 → 前端回退 toast。
 // ============================================================================================
 const NOTIFY_LEVELS = ['silent', 'toast', 'toast_sound', 'flash'];
-/** scenario → 默认通知级别（04 决策点 4 阿漂授权 I.R.I.S. 定）。 */
+/** scenario → 默认通知级别（04 决策点 4 阿漂授权 I.R.I.S. 定）。
+ *  批 08 通知设置面（2026-08-16）起可经 HEARTBEAT_SCENARIO_NOTIFY_LEVEL（JSON）覆盖，缺键回退此默认。
+ *  只保留 7 个真场景：presence_quip/memory_callback 是「07 动作先占位」死键（scenario 参数永不传这俩），
+ *  动作调制早已改走 ACTION_NOTIFY_LEVEL，此处删除。 */
 const SCENARIO_NOTIFY_LEVEL = {
   mood_shift: 'silent',        // 关怀式低打扰，别吓一跳
   mood_bright: 'toast',
@@ -175,26 +178,28 @@ const SCENARIO_NOTIFY_LEVEL = {
   idle_nudge: 'toast',
   reply_followup: 'toast',
   spontaneous: 'toast_sound',  // 自发/playful，可带轻响
-  welcome_back: 'toast',       // 06 边沿场景（先占位）
-  presence_quip: 'silent',     // 07 动作（先占位）
-  memory_callback: 'toast',    // 07 动作（先占位）
+  welcome_back: 'toast',       // 06 边沿场景
 };
-/** 批 07：动作对通知级别的调制（presence_quip 贴情境俏皮话只进话题不弹窗；playful 带轻响）。 */
+/** 批 07：动作对通知级别的调制（presence_quip 贴情境俏皮话只进话题不弹窗；playful 带轻响）。
+ *  未列出的动作（curious_question/share_observation）→ 跟随场景级别（notifyLevelFor 命中不到即 fallback）。
+ *  silent 动作在此无意义：deliverProactive 在 action==='silent' 时短路 HEARTBEAT_OK，永不走到 notifyLevelFor，故删除。
+ *  批 08 起可经 HEARTBEAT_ACTION_NOTIFY_LEVEL（JSON）覆盖，值可为 null 表示「回到跟随场景」。 */
 const ACTION_NOTIFY_LEVEL = {
   presence_quip: 'silent',
   playful_challenge: 'toast_sound',
   memory_callback: 'toast',
-  silent: 'silent',
 };
-/** 计算某场景/动作的通知级别；presence/心流等上下文可覆盖（06）。纯函数，便于单测。 */
+/** 计算某场景/动作的通知级别；presence/心流等上下文可覆盖（06）。纯函数，便于单测。
+ *  优先级：心流静默（硬编码，不开放调参——不打扰是底线）> 动作覆盖（可配，null/未命中=跟随场景）> 场景映射（可配，缺省 toast）。 */
 function notifyLevelFor(scenario, opts = {}) {
-  // 心流/深度专注中一律静默（06 集成时由 opts.inDeepFlow 传入）
+  // 心流/深度专注中一律静默（06 集成时由 opts.inDeepFlow 传入；刻意不放进可配置面）
   if (opts.inDeepFlow) return 'silent';
   // 批 07：动作调制优先于场景基础级别（04 决策点 4 级别表）
-  if (opts.action && NOTIFY_LEVELS.includes(ACTION_NOTIFY_LEVEL[opts.action])) {
-    return ACTION_NOTIFY_LEVEL[opts.action];
+  if (opts.action) {
+    const a = cfg.actionNotifyLevel?.[opts.action];
+    if (NOTIFY_LEVELS.includes(a)) return a;
   }
-  const lvl = SCENARIO_NOTIFY_LEVEL[scenario];
+  const lvl = cfg.scenarioNotifyLevel?.[scenario];
   return NOTIFY_LEVELS.includes(lvl) ? lvl : 'toast';
 }
 /** 各场景的 prompt 指令模板（共享上下文块在 buildScenarioPrompt 注入）。 */
@@ -207,7 +212,7 @@ const SCENARIO_PROMPTS = {
   reply_followup: '阿漂之前回应了你的主动消息，但之后又安静了一阵。自然地接住那个话头轻跟进一句，别重述你说过的原话，别追问他为什么没继续，语气像顺嘴一提。如果没什么值得跟进的，只回复 HEARTBEAT_OK。',
   welcome_back: '你留意到阿漂离开电脑一阵子后，刚刚回到键盘前。用一句轻盈的、像"欢迎回来"的问候自然搭话——可以顺口关心他这阵子忙了什么，但别追问、别查任务、别解释你怎么知道的。以你的人设说话，一两句就好。如果感觉此刻不必打扰，只回复 HEARTBEAT_OK。',
 };
-let cfg = { ...DEFAULTS, agents: {} };
+let cfg = { ...DEFAULTS, scenarioNotifyLevel: { ...SCENARIO_NOTIFY_LEVEL }, actionNotifyLevel: { ...ACTION_NOTIFY_LEVEL }, agents: {} };
 let deps = {};
 let timers = new Map();
 let tickTimers = new Map();
@@ -246,6 +251,28 @@ function parseChaosWeights(raw) {
       if (Number.isFinite(n) && n >= 0 && n <= 1000) out[k] = n;
     }
   } catch (_) { /* 非法 JSON → 空（默认权重） */ }
+  return out;
+}
+/**
+ * 批 08 通知设置面：通知级别映射 JSON 解析（HEARTBEAT_SCENARIO_NOTIFY_LEVEL / HEARTBEAT_ACTION_NOTIFY_LEVEL）。
+ * - 场景表：值须 ∈ NOTIFY_LEVELS（场景必须有一个级别，无「跟随」概念）。
+ * - 动作表：值须 ∈ NOTIFY_LEVELS，或 null（null = 回到「跟随场景级别」，覆盖内置默认）。
+ * 非法 JSON / 非对象 / 非法值一律丢弃（返回 {}，交给调用方 merge 内置默认），绝不让配置错误炸心跳。
+ * @param {string|undefined} raw 环境变量原始串
+ * @param {object} [opts] { allowNull?: boolean } 动作表传 true
+ * @returns {Record<string, string|null>} 过滤后的覆盖映射（只含合法键值）
+ */
+function parseNotifyLevelMap(raw, opts = {}) {
+  const out = {};
+  if (!raw) return out;
+  try {
+    const parsed = JSON.parse(String(raw));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === null && opts.allowNull) { out[k] = null; continue; }
+      if (typeof v === 'string' && NOTIFY_LEVELS.includes(v)) out[k] = v;
+    }
+  } catch (_) { /* 非法 JSON → 空（内置默认） */ }
   return out;
 }
 const validTime = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
@@ -324,6 +351,8 @@ function readPluginConfig() {
     seedProbability: clamp(e('HEARTBEAT_SEED_PROBABILITY'), 0.01, 1, 0.15),
     seedCooldownMin: clamp(e('HEARTBEAT_SEED_COOLDOWN_MIN'), 10, 4320, 240),
     seedCap: clamp(e('HEARTBEAT_SEED_CAP'), 1, 100, 12),
+    scenarioNotifyLevel: { ...SCENARIO_NOTIFY_LEVEL, ...parseNotifyLevelMap(e('HEARTBEAT_SCENARIO_NOTIFY_LEVEL')) },
+    actionNotifyLevel: { ...ACTION_NOTIFY_LEVEL, ...parseNotifyLevelMap(e('HEARTBEAT_ACTION_NOTIFY_LEVEL'), { allowNull: true }) },
     agents: {}
   };
   for (const [name, raw] of Object.entries(json.agents || {})) {
@@ -1672,6 +1701,8 @@ const SCENARIO_ENV_KEYS = {
   seedProbability: 'HEARTBEAT_SEED_PROBABILITY',
   seedCooldownMin: 'HEARTBEAT_SEED_COOLDOWN_MIN',
   seedCap: 'HEARTBEAT_SEED_CAP',
+  scenarioNotifyLevel: 'HEARTBEAT_SCENARIO_NOTIFY_LEVEL',
+  actionNotifyLevel: 'HEARTBEAT_ACTION_NOTIFY_LEVEL',
 };
 const ENV_TO_SCENARIO = Object.fromEntries(Object.entries(SCENARIO_ENV_KEYS).map(([k, v]) => [v, k]));
 function boolFromEnv(v, fallback) { return String(v ?? '').toLowerCase() === 'true' ? true : String(v ?? '').toLowerCase() === 'false' ? false : fallback; }
@@ -1707,6 +1738,8 @@ function getScenarioConfig() {
     seedProbability: cfg.seedProbability,
     seedCooldownMin: cfg.seedCooldownMin,
     seedCap: cfg.seedCap,
+    scenarioNotifyLevel: cfg.scenarioNotifyLevel,
+    actionNotifyLevel: cfg.actionNotifyLevel,
   };
 }
 

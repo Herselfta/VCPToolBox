@@ -251,6 +251,35 @@
               </label>
             </div>
           </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">notifications_active</span>通知级别</h4>
+            <div class="scenario-sub">
+              <div class="notify-map">
+                <div class="notify-group">
+                  <strong>场景 → 级别</strong>
+                  <p class="hint">每条主动消息按场景定「怎么喊」。心流中一律静默（不可配）。</p>
+                  <label v-for="k in SCENARIO_LEVEL_KEYS" :key="`sn-${k}`" class="notify-row">
+                    <span>{{ SCENARIO_LEVEL_LABELS[k] }}</span>
+                    <select v-model="scenario.scenarioNotifyLevel[k]">
+                      <option v-for="o in NOTIFY_LEVEL_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="notify-group">
+                  <strong>动作 → 级别</strong>
+                  <p class="hint">混沌抽中的动作可覆盖场景级别；「跟随场景」= 不覆盖、沿用该场景级别。</p>
+                  <label v-for="k in ACTION_LEVEL_KEYS" :key="`an-${k}`" class="notify-row">
+                    <span>{{ ACTION_LEVEL_LABELS[k] }}</span>
+                    <select v-model="scenario.actionNotifyLevel[k]">
+                      <option :value="null">跟随场景</option>
+                      <option v-for="o in NOTIFY_LEVEL_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <UiAlert v-if="selected.lastError" variant="danger">{{ selected.lastError }}</UiAlert>
@@ -342,10 +371,37 @@ const scenario = reactive<ScenarioConfig>({
   seedEnabled: false,
   seedProbability: 0.15,
   seedCooldownMin: 240,
-  seedCap: 12
+  seedCap: 12,
+  scenarioNotifyLevel: {} as Record<string, string>,
+  actionNotifyLevel: {} as Record<string, string | null>
 })
 // chaosWeights 以 JSON 文本编辑（object 不便直接双向绑定 textarea）
 const chaosWeightsText = ref('')
+// 通知级别映射编辑器：四级选项 + 场景/动作中文标签 + 键全集（顺序稳定展示，不依赖后端 key 顺序）
+const NOTIFY_LEVEL_OPTIONS = [
+  { value: 'silent', label: '静默' },
+  { value: 'toast', label: '气泡' },
+  { value: 'toast_sound', label: '气泡+提示音' },
+  { value: 'flash', label: '任务栏闪烁' }
+] as const
+const SCENARIO_LEVEL_LABELS: Record<string, string> = {
+  mood_shift: '情绪关怀',
+  mood_bright: '正向分享',
+  time_node: '时间节点',
+  idle_nudge: '闲置骚扰',
+  reply_followup: '回复跟进',
+  spontaneous: '自发小剧场',
+  welcome_back: '欢迎回来'
+}
+const SCENARIO_LEVEL_KEYS = Object.keys(SCENARIO_LEVEL_LABELS)
+const ACTION_LEVEL_LABELS: Record<string, string> = {
+  curious_question: '好奇提问',
+  memory_callback: '翻旧账',
+  share_observation: '分享观察',
+  playful_challenge: '俏皮挑战',
+  presence_quip: '在场打趣'
+}
+const ACTION_LEVEL_KEYS = Object.keys(ACTION_LEVEL_LABELS)
 let timer: number | undefined
 
 // 编辑动作标脏（syncing 哨兵下不标，避免服务端回写误触）
@@ -383,6 +439,13 @@ function syncScenario(sc: ScenarioConfig) {
   syncing = true
   try {
     Object.assign(scenario, sc)
+    // 通知级别映射：补全动作全集（缺失/跟随场景 = null），场景缺键兜底 toast
+    const sn = sc.scenarioNotifyLevel || {}
+    const an = sc.actionNotifyLevel || {}
+    scenario.scenarioNotifyLevel = {}
+    for (const k of SCENARIO_LEVEL_KEYS) scenario.scenarioNotifyLevel[k] = sn[k] ?? 'toast'
+    scenario.actionNotifyLevel = {}
+    for (const k of ACTION_LEVEL_KEYS) scenario.actionNotifyLevel[k] = an[k] ?? null
     // chaosWeights 是 object，转 JSON 文本供 textarea 编辑（空对象→空串，编辑更顺手）
     const w = sc.chaosWeights || {}
     chaosWeightsText.value = Object.keys(w).length ? JSON.stringify(w, null, 2) : ''
@@ -443,7 +506,9 @@ async function saveScenario() {
     seedEnabled: scenario.seedEnabled,
     seedProbability: scenario.seedProbability,
     seedCooldownMin: scenario.seedCooldownMin,
-    seedCap: scenario.seedCap
+    seedCap: scenario.seedCap,
+    scenarioNotifyLevel: scenario.scenarioNotifyLevel,
+    actionNotifyLevel: scenario.actionNotifyLevel
   })
   dirtyScenario.value = false
   showMessage('场景配置已保存并重载', 'success')
@@ -583,12 +648,21 @@ h2, h3, p { margin: 0; }
   font-size: 12px; padding: 8px; border: 1px solid var(--border-color); border-radius: 6px;
   background: var(--surface); color: var(--text-primary); resize: vertical;
 }
+.notify-map { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.notify-group { display: grid; gap: 8px; align-content: start; }
+.notify-group > strong { font-size: 12px; color: var(--text-secondary); }
+.notify-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--text-secondary); }
+.notify-row span { min-width: 72px; flex-shrink: 0; }
+.notify-row select {
+  flex: 1; padding: 6px 8px; border: 1px solid var(--border-color); border-radius: 6px;
+  background: var(--surface); color: var(--text-primary); font-size: 12px;
+}
 @media (max-width: 800px) {
   .layout { grid-template-columns: 1fr; }
   .agents { border-right: 0; padding: 0; }
   .settings { grid-template-columns: 1fr; }
   .run { grid-template-columns: 1fr; }
   .log-entry { grid-template-columns: 1fr; }
-  .scenario-grid, .scenario-sub { grid-template-columns: 1fr; }
+  .scenario-grid, .scenario-sub, .notify-map { grid-template-columns: 1fr; }
 }
 </style>
