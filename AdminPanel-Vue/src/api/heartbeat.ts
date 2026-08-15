@@ -17,6 +17,8 @@ export interface HeartbeatAgent {
     maxNotificationsPerRun?: number
   }
   runs: HeartbeatRun[]
+  // 主动消息账本（随 status 端点透传，含 notifyLevel）。条目结构见 ProactiveLogEntry。
+  proactiveLog?: ProactiveLogEntry[]
 }
 
 export interface HeartbeatRun {
@@ -70,6 +72,28 @@ export interface ScenarioConfig {
   moodBrightEnabled: boolean
   memoryFolder: string
   memoryBudgetMs: number
+  // 批05-07 三需求：在场探针 / 混沌能动性 / 念想种子
+  presenceEnabled: boolean
+  chaosEnabled: boolean
+  chaosNoveltyWindowMin: number
+  // chaosWeights：场景/动作基础权重覆盖（后端 parseChaosWeights 过滤非法键，值域 0-1000）
+  chaosWeights: Record<string, number>
+  seedEnabled: boolean
+  seedProbability: number
+  seedCooldownMin: number
+  seedCap: number
+}
+
+/** 主动消息账本条目（离线补发用，随 status 端点透传）。 */
+export interface ProactiveLogEntry {
+  seq: number
+  runId?: string | null
+  agentName?: string | null
+  scenario?: string | null
+  message?: string | null
+  // notifyLevel：silent=静默 / toast=气泡 / toast_sound=气泡+提示音
+  notifyLevel?: string | null
+  timestamp?: string | null
 }
 
 const quiet: RequestUiOptions = { showLoader: false }

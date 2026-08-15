@@ -205,6 +205,52 @@
               <p class="hint">主动消息前以最近对话做本地 BM25 记忆检索，让她"记得你"；纯本地不触第三方 API</p>
             </div>
           </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">person_search</span>在场探针
+              <input type="checkbox" v-model="scenario.presenceEnabled" /></h4>
+            <div class="scenario-sub">
+              <p class="hint">探知阿漂正在干嘛（前端上报），喂给混沌与俏皮场景做"贴着你正忙"的轻话。关闭时相关动作降权</p>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">shuffle</span>混沌能动性
+              <input type="checkbox" v-model="scenario.chaosEnabled" /></h4>
+            <div class="scenario-sub">
+              <p class="hint">取代线性瀑布：收集所有够格场景后加权随机抽一个，让主动消息不再永远命中第一个。关闭时回退原瀑布（回归不破）</p>
+              <label class="num">新鲜度窗口（分）
+                <UiInput v-model.number="scenario.chaosNoveltyWindowMin" type="number" min="30" max="2880" />
+              </label>
+              <label class="num wide">场景/动作权重（JSON，键=场景或动作名，值=权重 0-1000，0=禁选。空=内置默认）
+                <textarea
+                  v-model="chaosWeightsText"
+                  class="weights-textarea"
+                  rows="6"
+                  spellcheck="false"
+                  placeholder='{"idle_nudge":2,"curious_question":3,"silent":1}'
+                />
+              </label>
+              <p class="hint">合法键 = 场景 ∪ 动作（idle_nudge/time_node/mood_shift/spontaneous/reply_followup/mood_bright；curious_question/memory_callback/share_observation/playful_challenge/presence_quip/silent）。非法键后端静默丢弃，非法 JSON 此处阻断保存</p>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h4><span class="material-symbols-outlined">eco</span>念想种子
+              <input type="checkbox" v-model="scenario.seedEnabled" /></h4>
+            <div class="scenario-sub">
+              <p class="hint">让 Agent 不说话时也"惦记事"——低频生成好奇念想存账本，curious_question 冒头时织入消息（有连续个人轨迹，非空泛随机）</p>
+              <label class="num">生成概率（0-1）
+                <UiInput v-model.number="scenario.seedProbability" type="number" min="0.01" max="1" step="0.01" />
+              </label>
+              <label class="num">冷却（分）
+                <UiInput v-model.number="scenario.seedCooldownMin" type="number" min="10" max="4320" />
+              </label>
+              <label class="num">账本上限
+                <UiInput v-model.number="scenario.seedCap" type="number" min="1" max="100" />
+              </label>
+            </div>
+          </div>
         </section>
 
         <UiAlert v-if="selected.lastError" variant="danger">{{ selected.lastError }}</UiAlert>
@@ -219,6 +265,22 @@
             <p>{{ run.summary || run.error || '无摘要' }}</p>
           </div>
           <UiEmptyState v-if="!selected.runs?.length" title="暂无运行记录" />
+        </section>
+
+        <section class="proactive-log">
+          <h3>主动消息账本 <small>最近 {{ (selected.proactiveLog || []).length }} 条 · 含投递级别</small></h3>
+          <p class="hint">notifyLevel 决定 VCPChat 端如何"喊"这条消息：silent=静默（不出声）/ toast=气泡 / toast_sound=气泡+提示音</p>
+          <div v-for="entry in (selected.proactiveLog || [])" :key="entry.seq" class="log-entry">
+            <UiBadge :variant="notifyLevelVariant(entry.notifyLevel)">
+              {{ notifyLevelLabel(entry.notifyLevel) }}
+            </UiBadge>
+            <span>
+              <strong>{{ entry.scenario || '未知场景' }}</strong>
+              <small>{{ formatTime(entry.timestamp) }} · run {{ (entry.runId || '').slice(0, 8) || '—' }}</small>
+            </span>
+            <p>{{ entry.message || '（无内容）' }}</p>
+          </div>
+          <UiEmptyState v-if="!(selected.proactiveLog || []).length" title="暂无主动消息记录" />
         </section>
       </main>
 
@@ -272,8 +334,18 @@ const scenario = reactive<ScenarioConfig>({
   replyFollowUpCooldown: 180,
   moodBrightEnabled: false,
   memoryFolder: '',
-  memoryBudgetMs: 2000
+  memoryBudgetMs: 2000,
+  presenceEnabled: false,
+  chaosEnabled: false,
+  chaosNoveltyWindowMin: 240,
+  chaosWeights: {},
+  seedEnabled: false,
+  seedProbability: 0.15,
+  seedCooldownMin: 240,
+  seedCap: 12
 })
+// chaosWeights 以 JSON 文本编辑（object 不便直接双向绑定 textarea）
+const chaosWeightsText = ref('')
 let timer: number | undefined
 
 // 编辑动作标脏（syncing 哨兵下不标，避免服务端回写误触）
@@ -309,10 +381,41 @@ async function load() {
 
 function syncScenario(sc: ScenarioConfig) {
   syncing = true
-  try { Object.assign(scenario, sc) } finally { syncing = false }
+  try {
+    Object.assign(scenario, sc)
+    // chaosWeights 是 object，转 JSON 文本供 textarea 编辑（空对象→空串，编辑更顺手）
+    const w = sc.chaosWeights || {}
+    chaosWeightsText.value = Object.keys(w).length ? JSON.stringify(w, null, 2) : ''
+  } finally { syncing = false }
+}
+
+/** 解析 chaosWeights 文本框：非法 JSON → 返回 null（调用方据此中止保存并提示）。 */
+function parseChaosWeightsText() {
+  const raw = chaosWeightsText.value.trim()
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const out: Record<string, number> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      const n = Number(v)
+      if (!Number.isFinite(n) || n < 0 || n > 1000) return null
+      out[k] = n
+    }
+    return out
+  } catch {
+    return null
+  }
 }
 
 async function saveScenario() {
+  // chaosWeights 先校验文本框：非法 JSON 阻断保存（与后端 parseChaosWeights 丢弃不同，前端要响亮报错）
+  const parsedWeights = parseChaosWeightsText()
+  if (parsedWeights === null) {
+    showMessage('混沌权重 JSON 格式非法（须为对象，值域 0-1000），未保存', 'error')
+    return
+  }
+  scenario.chaosWeights = parsedWeights
   await heartbeatApi.saveScenarioConfig({
     proactiveEnabled: scenario.proactiveEnabled,
     tickMinutes: scenario.tickMinutes,
@@ -332,7 +435,15 @@ async function saveScenario() {
     replyFollowUpCooldown: scenario.replyFollowUpCooldown,
     moodBrightEnabled: scenario.moodBrightEnabled,
     memoryFolder: scenario.memoryFolder,
-    memoryBudgetMs: scenario.memoryBudgetMs
+    memoryBudgetMs: scenario.memoryBudgetMs,
+    presenceEnabled: scenario.presenceEnabled,
+    chaosEnabled: scenario.chaosEnabled,
+    chaosNoveltyWindowMin: scenario.chaosNoveltyWindowMin,
+    chaosWeights: scenario.chaosWeights,
+    seedEnabled: scenario.seedEnabled,
+    seedProbability: scenario.seedProbability,
+    seedCooldownMin: scenario.seedCooldownMin,
+    seedCap: scenario.seedCap
   })
   dirtyScenario.value = false
   showMessage('场景配置已保存并重载', 'success')
@@ -400,6 +511,21 @@ function formatTime(v?: string | null) {
   return v ? new Date(v).toLocaleString() : '未安排'
 }
 
+/** notifyLevel → 展示标签。与后端 AgentHeartbeat.js NOTIFY_LEVELS 对齐。 */
+function notifyLevelLabel(level?: string | null) {
+  if (level === 'silent') return '静默'
+  if (level === 'toast_sound') return '气泡+提示音'
+  if (level === 'toast') return '气泡'
+  return '气泡' // 未知/缺省 → 前端回退 toast
+}
+
+/** notifyLevel → Badge 颜色变体（语义化：静默低调、声音高亮）。 */
+function notifyLevelVariant(level?: string | null): 'success' | 'default' | 'warning' {
+  if (level === 'silent') return 'default'
+  if (level === 'toast_sound') return 'success'
+  return 'warning'
+}
+
 onMounted(async () => {
   await load()
   timer = window.setInterval(load, 5000)
@@ -430,6 +556,13 @@ h2, h3, p { margin: 0; }
 .runs { display: grid; gap: 8px; }
 .run { display: grid; grid-template-columns: minmax(170px, 240px) 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border-color); }
 .run p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.proactive-log { display: grid; gap: 8px; }
+.proactive-log h3 small { color: var(--text-secondary); font-weight: normal; margin-left: 6px; }
+.log-entry {
+  display: grid; grid-template-columns: auto minmax(150px, 240px) 1fr; gap: 12px;
+  align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border-color);
+}
+.log-entry p { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-primary); }
 .scenarios { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--border-color); border-radius: 10px; }
 .scenarios h3 { margin: 0; }
 .scenarios-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -445,11 +578,17 @@ h2, h3, p { margin: 0; }
 .scenarios .toggle input { accent-color: var(--accent-bg); }
 .scenarios .num { display: grid; gap: 4px; }
 .scenarios .num span { font-size: 12px; }
+.weights-textarea {
+  width: 100%; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px; padding: 8px; border: 1px solid var(--border-color); border-radius: 6px;
+  background: var(--surface); color: var(--text-primary); resize: vertical;
+}
 @media (max-width: 800px) {
   .layout { grid-template-columns: 1fr; }
   .agents { border-right: 0; padding: 0; }
   .settings { grid-template-columns: 1fr; }
   .run { grid-template-columns: 1fr; }
+  .log-entry { grid-template-columns: 1fr; }
   .scenario-grid, .scenario-sub { grid-template-columns: 1fr; }
 }
 </style>
