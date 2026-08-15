@@ -153,6 +153,8 @@ ModelRedirect.json
 agent_map.json
 preprocessor_order.json
 tag-processor-config.env
+# 多服务商注册表（含密钥，不入库；保留 .example）
+providers.json
 # 多模态识别 JSON 真相源（首启自动生成；私密提示词不应入库）
 multimodal-config.json
 

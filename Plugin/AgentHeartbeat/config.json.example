@@ -6,7 +6,9 @@
       "intervalMinutes": 30,
       "activeHours": { "start": "08:00", "end": "23:00", "timezone": "Asia/Shanghai" },
       "allowedTools": ["TimedTaskQuery", "DailyNoteSearcher", "ChromeBridge"],
-      "maxNotificationsPerRun": 1
+      "maxNotificationsPerRun": 1,
+      "provider": "",
+      "model": ""
     }
   }
 }

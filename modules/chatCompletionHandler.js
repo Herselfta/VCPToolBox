@@ -1,5 +1,6 @@
 // modules/chatCompletionHandler.js
 const messageProcessor = require('./messageProcessor.js');
+const providerRegistry = require('./providerRegistry.js');
 const vcpInfoHandler = require('../vcpInfoHandler.js');
 const contextManager = require('./contextManager.js');
 const roleDivider = require('./roleDivider.js');
@@ -1200,8 +1201,25 @@ class ChatCompletionHandler {
       const customApiUrl = req.headers['x-vcp-api-url'] || req.headers['x-upstream-api-url'];
       const customApiKey = req.headers['x-vcp-api-key'] || req.headers['x-upstream-api-key'];
 
-      const activeApiUrl = customApiUrl || process.env.API_URL || apiUrl;
-      const activeApiKey = customApiKey || process.env.API_Key || apiKey;
+      // 优先级链：X-VCP-Provider（按名，未知名→400）> X-VCP-API-URL/KEY 裸头 > env
+      const providerName = req.headers['x-vcp-provider'];
+      let activeApiUrl, activeApiKey;
+      if (providerName) {
+        const resolved = providerRegistry.resolve(providerName);
+        if (!resolved) {
+          // 配置错误要响亮地炸：未知 provider 名 → 400 + 可用列表
+          const err = new Error(`Unknown provider '${providerName}'. Available providers: [${providerRegistry.listNames().join(', ')}]`);
+          err.status = 400;
+          err.providerName = providerName;
+          throw err;
+        }
+        // provider 命中：非空字段优先，留空字段回退裸头 → env
+        activeApiUrl = resolved.url || customApiUrl || process.env.API_URL || apiUrl;
+        activeApiKey = resolved.key || customApiKey || process.env.API_Key || apiKey;
+      } else {
+        activeApiUrl = customApiUrl || process.env.API_URL || apiUrl;
+        activeApiKey = customApiKey || process.env.API_Key || apiKey;
+      }
 
       let firstAiAPIResponse = await fetchWithRetry(
         `${activeApiUrl}/v1/chat/completions`,
@@ -1369,7 +1387,7 @@ class ChatCompletionHandler {
           res.setHeader('Cache-Control', 'no-cache');
           res.setHeader('Connection', 'keep-alive');
 
-          const errorContent = `[ERROR] 代理服务器在连接上游API时失败，可能已达到重试上限或网络错误: ${error.message}`;
+          const errorContent = `[ERROR] 代理服务器在连接上游API时失败，可能已达到重试上限或网络错误${error.providerName ? `（provider: ${error.providerName}）` : ''}: ${error.message}`;
 
           // Send an error chunk
           const errorPayload = {
@@ -1404,7 +1422,7 @@ class ChatCompletionHandler {
           }
         } else {
           // Non-streaming failure
-          res.status(500).json({ error: 'Internal Server Error', details: error.message });
+          res.status(error.status || 500).json({ error: error.status === 400 ? error.message : 'Internal Server Error', details: error.message });
         }
         if (writeChatLog) {
           writeChatLog(originalBody,

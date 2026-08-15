@@ -32,6 +32,7 @@ VCPToolBox 是以 Node.js 为核心的 AI 中间层：大型插件运行时（`P
 
 - **ADR-0001** 心跳主动契约：vcpchatExtensions 以 `requestContext` 嵌套承载身份信息，后端双形状兼容
 - **ADR-0002** 工作留存机制：仓库装决策/票据/计划，memory 装进度，批次边界四件套守恒
+- **ADR-0003** 后端多服务商解析收敛在 VCP 服务器层：插件只传 `X-VCP-Provider` 名字，密钥与解析单点收敛在 `modules/providerRegistry.js`
 
 （现存平面决策文档如 `docs/ARCHITECTURE.md` §9「关键设计决策」、`docs/*DEVPLAN.md` 继续有效，ADR 与它们交叉引用，不重写。）
 

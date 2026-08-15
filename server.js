@@ -106,6 +106,7 @@ async function ensureTvsDirectory() {
 
 const crypto = require('crypto');
 const agentManager = require('./modules/agentManager.js'); // 新增：Agent管理器
+const providerRegistry = require('./modules/providerRegistry.js'); // 后端多服务商注册表
 const tvsManager = require('./modules/tvsManager.js'); // 新增：TVS管理器
 const toolboxManager = require('./modules/toolboxManager.js');
 const dynamicToolRegistry = require('./modules/dynamicToolRegistry.js');
@@ -928,13 +929,19 @@ app.get('/v1/models', async (req, res) => {
     };
 
     try {
-        const customApiUrl = req.headers['x-vcp-api-url'] || req.headers['x-upstream-api-url'];
-        const customApiKey = req.headers['x-vcp-api-key'] || req.headers['x-upstream-api-key'];
-
         console.log(`[VCPToolBox - /v1/models] Incoming headers:`, JSON.stringify(req.headers));
 
-        const activeApiUrl = customApiUrl || process.env.API_URL || apiUrl;
-        const activeApiKey = customApiKey || process.env.API_Key || apiKey;
+        // 优先级链：X-VCP-Provider（按名，未知名→400）> X-VCP-API-URL/KEY 裸头 > env
+        const resolved = providerRegistry.resolveForRequest(req.headers, {
+            url: process.env.API_URL || apiUrl,
+            key: process.env.API_Key || apiKey,
+        });
+        if (!resolved.ok) {
+            console.warn(`[VCPToolBox - /v1/models] ${resolved.error}`);
+            return res.status(resolved.status).json({ error: resolved.error });
+        }
+        const activeApiUrl = resolved.url;
+        const activeApiKey = resolved.key;
 
         console.log(`[VCPToolBox - /v1/models] Using activeApiUrl: ${activeApiUrl}`);
 
@@ -1722,6 +1729,11 @@ async function startServer() {
     agentManager.setAgentDir(AGENT_DIR);
     await agentManager.initialize(DEBUG_MODE);
     console.log('Agent管理器初始化完成。');
+
+    // 初始化多服务商注册表（providers.json 不存在则空表，全量回退 env）
+    console.log('正在初始化多服务商注册表...');
+    await providerRegistry.initialize();
+    console.log('多服务商注册表初始化完成。');
 
     console.log('正在初始化TVS管理器...');
     tvsManager.setTvsDir(TVS_DIR);

@@ -14,6 +14,7 @@
 
 | ADR | 标题 | 状态 |
 |-----|------|------|
+| [0003-backend-provider-resolution.md](./0003-backend-provider-resolution.md) | 后端多服务商解析收敛在 VCP 服务器层 | accepted |
 | [0002-heartbeat-work-retention.md](./0002-heartbeat-work-retention.md) | 工作留存机制：仓库装决策/票据/计划，memory 装进度 | accepted |
 | [0001-heartbeat-proactive-contract.md](./0001-heartbeat-proactive-contract.md) | 心跳主动契约：vcpchatExtensions requestContext 嵌套形状 | accepted |
 

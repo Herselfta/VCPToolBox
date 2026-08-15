@@ -338,7 +338,10 @@ function normalizeAgent(raw = {}, name = '') {
     intervalMinutes: clamp(raw.intervalMinutes, 5, 1440, cfg.interval),
     activeHours: { start: raw.activeHours?.start || cfg.start, end: raw.activeHours?.end || cfg.end, timezone: raw.activeHours?.timezone || 'Asia/Shanghai' },
     allowedTools: tools,
-    maxNotificationsPerRun: clamp(raw.maxNotificationsPerRun, 1, 10, 1)
+    maxNotificationsPerRun: clamp(raw.maxNotificationsPerRun, 1, 10, 1),
+    // 多服务商适配（ADR-0003）：provider=心跳三处 LLM 调用 loopback 时携带的 VCP provider 名（缺省走 config.env）；model=对话路模型覆盖（缺省回退 AA agent 默认 modelId）
+    provider: typeof raw.provider === 'string' ? raw.provider.trim() : '',
+    model: typeof raw.model === 'string' ? raw.model.trim() : ''
   };
 }
 function knownAssistantNames() {
@@ -650,10 +653,12 @@ async function maybeGenerateSeed(name, { now = Date.now(), rng = Math.random } =
   try {
     const shadow = shadowFor(name);
     const digestBlock = shadow.digest ? `\n最近你们聊到的内容（参考，别照搬）：\n${shadow.digest}\n` : '';
+    // 多服务商适配（ADR-0003）：念想种子生成跟随心跳 provider/model（缺省回退 AA agent 默认）
+    const hbAgent = cfg.agents[name] || {};
     // 超时定时器必须随 race 结束清除，否则泄漏孤儿定时器拖住测试进程（与 deliverProactive 同款陷阱）
     let seedTimeoutId;
     const result = await Promise.race([
-      assistant.processToolCall({ agent_name: name, prompt: `${SEED_GEN_PROMPT}\n${digestBlock}`, maid: '系统心跳·念想', temporary_contact: true, session_id: `heartbeat-seed:${name}` }),
+      assistant.processToolCall({ agent_name: name, prompt: `${SEED_GEN_PROMPT}\n${digestBlock}`, maid: '系统心跳·念想', temporary_contact: true, session_id: `heartbeat-seed:${name}`, provider: hbAgent.provider || '', model: hbAgent.model || '' }),
       new Promise((_, rej) => { seedTimeoutId = setTimeout(() => rej(new Error('seed gen timeout')), 120000); }),
     ]).finally(() => clearTimeout(seedTimeoutId));
     const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, 300);
@@ -1165,6 +1170,8 @@ async function flushWhisperSediment(name) {
         '直接输出笔记正文（一两段话）+ 末尾一行 Tag:（逗号分隔）。如无价值，只回 SKIP。'
       ].filter(Boolean).join('\n');
       // 3. 调 AgentAssistant 生成笔记正文（独立 session_id 避免污染主动消息上下文）
+      // 多服务商适配（ADR-0003）：悄悄话沉淀跟随心跳 provider/model
+      const hbAgent = cfg.agents[name] || {};
       let timeoutId;
       const extractRes = await Promise.race([
         assistant.processToolCall({
@@ -1173,7 +1180,9 @@ async function flushWhisperSediment(name) {
           maid: '系统心跳',
           temporary_contact: true,
           session_id: `whisper-sediment:${name}:${buffer.topicId}`,
-          inject_tools: ''
+          inject_tools: '',
+          provider: hbAgent.provider || '',
+          model: hbAgent.model || ''
         }),
         new Promise((_, rej) => { timeoutId = setTimeout(() => rej(new Error('whisper extract timeout')), cfg.whisperMemoryBudgetMs); })
       ]).finally(() => clearTimeout(timeoutId));
@@ -1249,7 +1258,7 @@ async function deliverProactive({ name, scenario, context = {}, runId, rng = Mat
   // 超时定时器必须随 race 结束清除，否则每次心跳泄漏一个 600s 孤儿定时器（测试进程也因此无法退出）
   let timeoutId;
   const result = await Promise.race([
-    assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent?.allowedTools?.join(',') || '' }),
+    assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent?.allowedTools?.join(',') || '', provider: agent?.provider || '', model: agent?.model || '' }),
     new Promise((_, rej) => { timeoutId = setTimeout(() => rej(new Error('heartbeat timeout')), cfg.maxRun * 1000); }),
   ]).finally(() => clearTimeout(timeoutId));
   const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary);

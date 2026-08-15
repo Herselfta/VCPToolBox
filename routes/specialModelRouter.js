@@ -5,6 +5,7 @@ const dotenv = require('dotenv');
 dotenv.config({ path: 'config.env' });
 
 const router = express.Router();
+const providerRegistry = require('../modules/providerRegistry.js');
 const API_URL = process.env.API_URL;
 const API_KEY = process.env.API_Key;
 const DEBUG_MODE = (process.env.DebugMode || "False").toLowerCase() === "true";
@@ -86,11 +87,16 @@ router.post('/v1/chat/completions', async (req, res) => {
     };
 
     try {
-        const customApiUrl = req.headers['x-vcp-api-url'] || req.headers['x-upstream-api-url'];
-        const customApiKey = req.headers['x-vcp-api-key'] || req.headers['x-upstream-api-key'];
-
-        const activeApiUrl = customApiUrl || process.env.API_URL || API_URL;
-        const activeApiKey = customApiKey || process.env.API_Key || API_KEY;
+        // 优先级链：X-VCP-Provider > X-VCP-API-URL/KEY 裸头 > env
+        const resolved = providerRegistry.resolveForRequest(req.headers, {
+            url: process.env.API_URL || API_URL,
+            key: process.env.API_Key || API_KEY,
+        });
+        if (!resolved.ok) {
+            return res.status(resolved.status).json({ error: resolved.error });
+        }
+        const activeApiUrl = resolved.url;
+        const activeApiKey = resolved.key;
 
         const { default: fetch } = await import('node-fetch');
         const apiResponse = await fetch(`${activeApiUrl}/v1/chat/completions`, {
@@ -139,11 +145,16 @@ router.post('/v1/embeddings', async (req, res) => {
     try {
         await waitForRateLimit();
 
-        const customApiUrl = req.headers['x-vcp-api-url'] || req.headers['x-upstream-api-url'];
-        const customApiKey = req.headers['x-vcp-api-key'] || req.headers['x-upstream-api-key'];
-
-        const activeApiUrl = customApiUrl || process.env.API_URL || API_URL;
-        const activeApiKey = customApiKey || process.env.API_Key || API_KEY;
+        // 优先级链：X-VCP-Provider > X-VCP-API-URL/KEY 裸头 > env
+        const resolved = providerRegistry.resolveForRequest(req.headers, {
+            url: process.env.API_URL || API_URL,
+            key: process.env.API_Key || API_KEY,
+        });
+        if (!resolved.ok) {
+            return res.status(resolved.status).json({ error: resolved.error });
+        }
+        const activeApiUrl = resolved.url;
+        const activeApiKey = resolved.key;
 
         const { default: fetch } = await import('node-fetch');
         const apiResponse = await fetch(`${activeApiUrl}/v1/embeddings`, {

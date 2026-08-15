@@ -188,7 +188,7 @@ function loadAgentsFromLocalConfig() {
 
     if (Array.isArray(config.agents)) {
         for (const agent of config.agents) {
-            const { baseName, modelId, chineseName, systemPrompt, maxOutputTokens, temperature, description } = agent;
+            const { baseName, modelId, chineseName, systemPrompt, maxOutputTokens, temperature, description, provider, delegationModel } = agent;
 
             if (!modelId || !chineseName) {
                 if (DEBUG_MODE) console.error(`[AgentAssistant Service] Skipping agent ${baseName || chineseName}: Missing MODEL_ID or CHINESE_NAME.`);
@@ -207,6 +207,9 @@ function loadAgentsFromLocalConfig() {
                 maxOutputTokens: parseInt(maxOutputTokens || '40000', 10),
                 temperature: parseFloat(temperature || '0.7'),
                 description: description || `Assistant ${chineseName}.`,
+                // 多服务商适配（ADR-0003）：provider=本 agent loopback 时携带的 VCP provider 名（缺省走 config.env）；delegationModel=委托链专用模型覆盖（缺省回退 id）
+                provider: provider || '',
+                delegationModel: delegationModel || ''
             };
             if (DEBUG_MODE) console.error(`[AgentAssistant Service] Loaded agent: '${chineseName}' (Base: ${baseName}, ModelID: ${modelId})`);
         }
@@ -222,7 +225,9 @@ function listAgents() {
         name: agent.name,
         baseName: agent.baseName,
         modelId: agent.id,
-        description: agent.description
+        description: agent.description,
+        provider: agent.provider || '',
+        delegationModel: agent.delegationModel || ''
     }));
 }
 
@@ -233,7 +238,9 @@ function getAgentSummary(agentName) {
         name: agent.name,
         baseName: agent.baseName,
         modelId: agent.id,
-        description: agent.description
+        description: agent.description,
+        provider: agent.provider || '',
+        delegationModel: agent.delegationModel || ''
     };
 }
 
@@ -671,7 +678,7 @@ async function processToolCall(args) {
         throwToolError(errorMsg);
     }
 
-    const { agent_name, prompt, timely_contact, temporary_contact, maid, task_delegation, query_delegation, cancel_delegation, inject_tools, river_context, __vcp_timed_call } = args;
+    const { agent_name, prompt, timely_contact, temporary_contact, maid, task_delegation, query_delegation, cancel_delegation, inject_tools, river_context, __vcp_timed_call, provider, model } = args;
 
     // Handle cancelling a delegation
     if (cancel_delegation) {
@@ -733,6 +740,15 @@ async function processToolCall(args) {
     }
 
     const senderName = maid || "系统助手";
+
+    // 多服务商适配（ADR-0003）：调用级 provider/model 覆盖。
+    // effectiveProvider：loopback 请求携带的 X-VCP-Provider 名，优先 args.provider，回退 agentConfig.provider，皆空则不带（走 config.env 默认）。
+    // contactModel：通讯/心跳等对话路模型，优先 args.model，回退 agentConfig.id。
+    // delegationModel：委托链工作路模型，优先 args.model，回退 agentConfig.delegationModel，再回退 agentConfig.id。
+    const effectiveProvider = provider || agentConfig.provider || '';
+    const contactModel = model || agentConfig.id;
+    const delegationModelResolved = model || agentConfig.delegationModel || agentConfig.id;
+
     const promptWithRiverAttachment = buildUserPromptContentWithRiverAttachment(prompt, river_context, senderName);
     const promptTextForStorage = typeof promptWithRiverAttachment === 'string'
         ? promptWithRiverAttachment
@@ -804,7 +820,7 @@ async function processToolCall(args) {
         if (DEBUG_MODE) console.error(`[AgentAssistant Service] Starting async delegation ${delegationId} for ${agent_name}`);
 
         // Launch the background task un-awaited
-        executeDelegation(delegationId, agentConfig, promptWithRiverAttachment, promptTextForStorage, delegationSenderName, temporaryToolsSystemPrompt).catch(async err => {
+        executeDelegation(delegationId, agentConfig, promptWithRiverAttachment, promptTextForStorage, delegationSenderName, temporaryToolsSystemPrompt, effectiveProvider, delegationModelResolved).catch(async err => {
             console.error(`[AgentAssistant Service] Background delegation task ${delegationId} failed:`, err);
             const state = activeDelegations.get(delegationId);
             const status = err.code === 'DELEGATION_CANCELLED' ? 'Cancelled' : 'Failed';
@@ -888,7 +904,7 @@ async function processToolCall(args) {
             messagesForVCP.splice(1, 0, ...history); // Insert history after system prompt
         }
         const payloadForVCP = {
-            model: agentConfig.id,
+            model: contactModel,
             messages: messagesForVCP,
             max_tokens: agentConfig.maxOutputTokens,
             temperature: agentConfig.temperature,
@@ -897,8 +913,11 @@ async function processToolCall(args) {
 
         if (DEBUG_MODE) console.error(`[AgentAssistant Service] Sending request to VCP Server for agent ${agent_name}`);
 
+        const loopbackHeaders = { 'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`, 'Content-Type': 'application/json' };
+        if (effectiveProvider) loopbackHeaders['X-VCP-Provider'] = effectiveProvider;
+
         const responseFromVCP = await axios.post(`${VCP_API_TARGET_URL}/chat/completions`, payloadForVCP, {
-            headers: { 'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`, 'Content-Type': 'application/json' },
+            headers: loopbackHeaders,
             timeout: (parseInt(process.env.PLUGIN_COMMUNICATION_TIMEOUT) || DEFAULT_PLUGIN_COMMUNICATION_TIMEOUT_MS)
         });
 
@@ -979,7 +998,7 @@ async function processToolCall(args) {
 /**
  * Executes a delegated task asynchronously by running a bounded conversation loop
  */
-async function executeDelegation(delegationId, agentConfig, taskPromptContent, taskPromptText, senderName, temporaryToolsSystemPrompt = '') {
+async function executeDelegation(delegationId, agentConfig, taskPromptContent, taskPromptText, senderName, temporaryToolsSystemPrompt = '', effectiveProvider = '', delegationModelResolved = '') {
     const userSessionId = `agent_${agentConfig.baseName}_delegation_session`;
     const lockKey = `${agentConfig.baseName}::${userSessionId}`;
 
@@ -1048,15 +1067,18 @@ async function executeDelegation(delegationId, agentConfig, taskPromptContent, t
             if (DEBUG_MODE) console.error(`[AgentAssistant Delegation] Round ${state.currentRound + 1}/${DELEGATION_MAX_ROUNDS} for ${delegationId}`);
 
             const payloadForVCP = {
-                model: agentConfig.id,
+                model: delegationModelResolved || agentConfig.id,
                 messages: messagesForVCP,
                 max_tokens: agentConfig.maxOutputTokens,
                 temperature: agentConfig.temperature,
                 stream: false
             };
 
+            const delegationHeaders = { 'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`, 'Content-Type': 'application/json' };
+            if (effectiveProvider) delegationHeaders['X-VCP-Provider'] = effectiveProvider;
+
             const responseFromVCP = await axios.post(`${VCP_API_TARGET_URL}/chat/completions`, payloadForVCP, {
-                headers: { 'Authorization': `Bearer ${VCP_SERVER_ACCESS_KEY}`, 'Content-Type': 'application/json' },
+                headers: delegationHeaders,
                 timeout: (parseInt(process.env.PLUGIN_COMMUNICATION_TIMEOUT) || DEFAULT_PLUGIN_COMMUNICATION_TIMEOUT_MS)
             });
 
