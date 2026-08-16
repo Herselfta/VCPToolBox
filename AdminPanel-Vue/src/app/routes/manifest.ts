@@ -14,6 +14,7 @@ export type AppRouteId =
   | "login"
   | "dashboard"
   | "base-config"
+  | "providers-manager"
   | "theme-editor"
   | "dynamic-tools-manager"
   | "daily-notes-manager"
@@ -107,6 +108,16 @@ export const APP_ROUTE_MANIFEST: readonly AppRouteMeta[] = [
     path: "/base-config",
     title: "全局基础配置",
     icon: "settings",
+    requiresAuth: true,
+    navGroup: "core",
+    showInSidebar: true,
+  },
+  {
+    id: "providers-manager",
+    routeName: "ProvidersManager",
+    path: "/providers-manager",
+    title: "服务商管理",
+    icon: "cloud",
     requiresAuth: true,
     navGroup: "core",
     showInSidebar: true,

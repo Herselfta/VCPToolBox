@@ -54,6 +54,9 @@ export type * from "./openHerPersona";
 export { adminConfigApi } from "./admin-config";
 export type * from "./admin-config";
 
+export { providerApi } from "./provider";
+export type * from "./provider";
+
 export { authApi } from "./auth";
 export type * from "./auth";
 

@@ -2,6 +2,7 @@ export const APP_ROUTE_COMPONENTS = {
   login: () => import("@/views/Login.vue"),
   dashboard: () => import("@/views/Dashboard.vue"),
   "base-config": () => import("@/views/BaseConfig.vue"),
+  "providers-manager": () => import("@/views/ProvidersManager.vue"),
   "daily-notes-manager": () => import("@/views/DailyNotesManager.vue"),
   "knowledge-base-manager": () => import("@/views/DailyNotesManager.vue"),
   "vcp-forum": () => import("@/views/VcpForum.vue"),

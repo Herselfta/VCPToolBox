@@ -157,6 +157,67 @@ class ProviderRegistry {
     listNames() {
         return Array.from(this.providers.keys());
     }
+
+    /**
+     * 返回当前注册表纯对象快照 { name: { url, key } }，供管理 API 读取。
+     * @returns {Object<string, {url:string, key:string}>}
+     */
+    list() {
+        const out = {};
+        for (const [name, entry] of this.providers.entries()) {
+            out[name] = { url: entry.url, key: entry.key };
+        }
+        return out;
+    }
+
+    /**
+     * 全量替换注册表并落盘 providers.json（管理 API 增删改统一入口）。
+     * 先规范化入参（非对象/非法条目跳过），写盘成功后再更新内存表，避免写失败时内存与磁盘不一致。
+     * 保留原文件 providers 之外的说明字段（_comment/_usage 等）。
+     * @param {Object<string, {url:string, key:string}>} providersObj
+     * @returns {Promise<{count:number, names:string[]}>}
+     */
+    async replaceAll(providersObj) {
+        const next = new Map();
+        if (providersObj && typeof providersObj === 'object') {
+            for (const name of Object.keys(providersObj)) {
+                const entry = providersObj[name];
+                if (!entry || typeof entry !== 'object') continue;
+                const url = typeof entry.url === 'string' ? entry.url.trim() : '';
+                const key = typeof entry.key === 'string' ? entry.key.trim() : '';
+                next.set(name, { url, key });
+            }
+        }
+        await this._persistToFile(next);
+        this.providers = next;
+        console.log(`[ProviderRegistry] Saved ${this.providers.size} provider(s): [${this.listNames().join(', ')}].`);
+        return { count: next.size, names: Array.from(next.keys()) };
+    }
+
+    /**
+     * 写盘：保留原文件非 providers 字段，仅替换 providers。直接 writeFile 对齐 routes/admin/config.js 风格；
+     * 一次坏写由 loadProviders 的 try/catch + 保留旧表兜底，不会清空已加载配置。
+     */
+    async _persistToFile(nextMap) {
+        let doc = {};
+        try {
+            const raw = await fs.readFile(PROVIDERS_FILE, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                doc = parsed;
+            }
+        } catch (error) {
+            // 文件不存在或解析失败：从空文档开始
+        }
+
+        const providersObj = {};
+        for (const [name, entry] of nextMap.entries()) {
+            providersObj[name] = { url: entry.url, key: entry.key };
+        }
+        doc.providers = providersObj;
+
+        await fs.writeFile(PROVIDERS_FILE, JSON.stringify(doc, null, 2) + '\n', 'utf-8');
+    }
 }
 
 const providerRegistry = new ProviderRegistry();

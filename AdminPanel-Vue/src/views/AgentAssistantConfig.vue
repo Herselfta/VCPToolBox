@@ -316,6 +316,32 @@
                 />
               </UiField>
 
+              <UiField
+                label="Provider（服务商名）"
+                description="可选。填 providers.json 里已注册的 provider 名，如 gg；留空走 config.env 默认服务商。"
+              >
+                <UiInput
+                  type="text"
+                  v-model="agent.provider"
+                  :name="`agent-provider-${index}`"
+                  autocomplete="off"
+                  placeholder="留空 = 默认，或填如 gg"
+                />
+              </UiField>
+
+              <UiField
+                label="委托模型（delegationModel）"
+                description="可选。委托链专用模型覆盖；留空回退「模型 ID」。"
+              >
+                <UiInput
+                  type="text"
+                  v-model="agent.delegationModel"
+                  :name="`agent-delegation-model-${index}`"
+                  autocomplete="off"
+                  placeholder="留空 = 使用模型 ID"
+                />
+              </UiField>
+
               <UiField label="角色说明">
                 <UiTextarea
                   v-model="agent.personality"

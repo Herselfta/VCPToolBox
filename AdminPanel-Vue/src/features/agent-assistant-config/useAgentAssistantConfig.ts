@@ -21,6 +21,8 @@ export interface AgentConfig {
   systemPrompt: string;
   maxOutputTokens: number;
   temperature: number;
+  provider: string;
+  delegationModel: string;
 }
 
 let nextAgentConfigLocalId = 0;
@@ -39,6 +41,8 @@ function createAgentConfig(
     systemPrompt: entry.systemPrompt ?? "",
     maxOutputTokens: entry.maxOutputTokens ?? 8000,
     temperature: entry.temperature ?? 0.7,
+    provider: entry.provider ?? "",
+    delegationModel: entry.delegationModel ?? "",
   };
 }
 
@@ -135,6 +139,8 @@ function normalizeAgentEntry(agent: unknown): AgentConfig {
       8000
     ),
     temperature: pickNumber(source, ["temperature", "temp"], 0.7),
+    provider: pickString(source, ["provider", "providerName"]),
+    delegationModel: pickString(source, ["delegationModel", "delegation_model"]),
   });
 }
 
@@ -399,6 +405,8 @@ function normalizeConfigPayload(payload: unknown): AgentAssistantConfigResponse 
             8000
           ),
           temperature: pickNumber(isRecord(item) ? item : {}, ["temperature", "temp"], 0.7),
+          provider: pickString(isRecord(item) ? item : {}, ["provider", "providerName"]),
+          delegationModel: pickString(isRecord(item) ? item : {}, ["delegationModel", "delegation_model"]),
         }))
       : [],
   };
@@ -693,6 +701,8 @@ export function useAgentAssistantConfig() {
             systemPrompt: agent.systemPrompt,
             maxOutputTokens: agent.maxOutputTokens || 8000,
             temperature: agent.temperature || 0.7,
+            provider: agent.provider || "",
+            delegationModel: agent.delegationModel || "",
           })),
       };
 

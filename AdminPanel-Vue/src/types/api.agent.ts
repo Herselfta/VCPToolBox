@@ -10,6 +10,8 @@ export interface AgentAssistantConfigAgent {
   systemPrompt?: string;
   maxOutputTokens?: number;
   temperature?: number;
+  provider?: string;
+  delegationModel?: string;
 }
 
 export interface AgentAssistantConfigResponse {

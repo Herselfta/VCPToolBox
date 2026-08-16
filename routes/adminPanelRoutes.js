@@ -115,6 +115,7 @@ module.exports = function (
   mount("/", "tarotDivination"); // Handles /tarot-divination/*
   mount("/", "toolCallRecords"); // Handles /tool-call-records/*
   mount("/", "heartbeat"); // Handles /heartbeat/*
+  mount("/", "providers"); // Handles /providers
 
   return adminApiRouter;
 };
