@@ -24,7 +24,7 @@ docker-compose logs -f
 docker-compose down
 
 方式三：PM2生产环境（推荐生产）
-npx pm2 start server.js --name vcp-toolbox
+pm2 start server.js --name vcp-toolbox
 npm run start:pm2    ← 启动
 npm run restart:pm2  ← 重启
 npm run stop:pm2     ← 停止
