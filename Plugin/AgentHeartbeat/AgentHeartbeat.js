@@ -1635,6 +1635,12 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
 async function reloadConfig() { for (const t of timers.values()) clearTimeout(t); timers.clear(); for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear(); readPluginConfig(); for (const name of Object.keys(cfg.agents)) { await loadState(name); const s = stateFor(name); const due = s.nextDueAt ? new Date(s.nextDueAt).getTime() : 0; schedule(name, due ? Math.max(0, due - Date.now()) : cfg.tickMinutes * 60000); scheduleTick(name, cfg.tickMinutes * 60000); } return getStatus(); }
 function getStatus() { return { enabled: cfg.enabled, agents: Object.keys(cfg.agents).map(name => ({ name, config: cfg.agents[name], ...stateFor(name), running: running.has(name) })) }; }
 async function initialize(config = {}, dependencies = {}) { deps = dependencies; injectedConfig = config;
+  // 热重载防御（2026-09-05 心跳死亡事故）：Plugin 管理器热重载先 shutdown() 旧实例（置模块级 stopping=true、
+  // 清空全部定时器），再 require 同一缓存模块重新 initialize——若不复位 stopping，schedule/scheduleTick
+  // 会永久静默失效（进程活着、零报错、心跳死透）。复位 + 防御性清空定时器表，保证重初始化必定重排。
+  stopping = false;
+  for (const t of timers.values()) clearTimeout(t); timers.clear();
+  for (const t of tickTimers.values()) clearTimeout(t); tickTimers.clear();
   // 批 06：用户在场探针默认依赖注入（deps.userPresence 未提供时用 modules/userPresence，
   // 插件级 config.env 优先于进程 env 作为配置源——与心跳自身的 e() 解析一致）
   try {
