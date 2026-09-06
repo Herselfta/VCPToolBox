@@ -1286,10 +1286,28 @@ async function deliverProactive({ name, scenario, context = {}, runId, rng = Mat
   const prompt = await buildScenarioPrompt({ name, scenario, context: { ...context, action, seed: seed?.seed || null }, runId, agent, memoryBlock });
   // 超时定时器必须随 race 结束清除，否则每次心跳泄漏一个 600s 孤儿定时器（测试进程也因此无法退出）
   let timeoutId;
+  // 僵尸请求防护（2026-09-06 事故）：race 超时只是心跳放弃等待，若不真取消，底层 fetch 会继续
+  // 占住 AgentAssistant 单并发队列（实测残尸 12.4h，期间所有 tick skipped_busy 死活）。三层防御：
+  // ① AbortSignal.timeout 真取消 axios 请求；② 兜底调 /v1/interrupt 级联中止上游（agent 心跳
+  // 请求无 requestId 时 vcp 中止找不到目标，无害）；③ heartbeat timeout 的 error 上抛，finally 重排照常。
+  const heartbeatAbortSignal = AbortSignal.timeout(cfg.maxRun * 1000);
   const result = await Promise.race([
-    assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent?.allowedTools?.join(',') || '', provider: agent?.provider || '', model: agent?.model || '' }),
+    assistant.processToolCall({ agent_name: name, prompt, maid: '系统心跳', temporary_contact: true, session_id: `heartbeat:${name}`, inject_tools: agent?.allowedTools?.join(',') || '', provider: agent?.provider || '', model: agent?.model || '', abortSignal: heartbeatAbortSignal }),
     new Promise((_, rej) => { timeoutId = setTimeout(() => rej(new Error('heartbeat timeout')), cfg.maxRun * 1000); }),
-  ]).finally(() => clearTimeout(timeoutId));
+  ]).catch(async (err) => {
+    if (err && err.message === 'heartbeat timeout') {
+      // 兜底级联中止：通知总线杀掉该请求的上游 fetch（命中 activeRequests[id] 才生效）
+      try {
+        const port = deps.pluginManager?.vcpPort || process.env.PORT || 6005;
+        const key = process.env.ACCESS_KEY || process.env.KEY || '';
+        await fetch(`http://127.0.0.1:${port}/v1/interrupt`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+          body: JSON.stringify({ requestId: `hb-${started}-${hash(name).slice(0, 6)}` }), signal: AbortSignal.timeout(5000),
+        });
+      } catch (_) { /* 尽力而为：abort 失败不影响心跳自身的超时语义 */ }
+    }
+    throw err;
+  }).finally(() => clearTimeout(timeoutId));
   const text = trim(result?.content?.find(x => x.type === 'text')?.text || result?.result || result, cfg.maxSummary);
   return { ok: true, text, scenario, context, action };
 }

@@ -928,7 +928,9 @@ async function processToolCall(args) {
 
         const responseFromVCP = await axios.post(`${VCP_API_TARGET_URL}/chat/completions`, payloadForVCP, {
             headers: loopbackHeaders,
-            timeout: (parseInt(process.env.PLUGIN_COMMUNICATION_TIMEOUT) || DEFAULT_PLUGIN_COMMUNICATION_TIMEOUT_MS)
+            // 2026-09-06 僵尸请求防护：心跳传 abortSignal 时同步收紧 axios 超时，真取消而非无限等
+            timeout: args.abortSignal ? Math.min((parseInt(process.env.PLUGIN_COMMUNICATION_TIMEOUT) || DEFAULT_PLUGIN_COMMUNICATION_TIMEOUT_MS), 660000) : (parseInt(process.env.PLUGIN_COMMUNICATION_TIMEOUT) || DEFAULT_PLUGIN_COMMUNICATION_TIMEOUT_MS),
+            signal: args.abortSignal || undefined
         });
 
         const assistantResponseContent = responseFromVCP.data?.choices?.[0]?.message?.content;
