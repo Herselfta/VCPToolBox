@@ -35,6 +35,14 @@ const IS_WIN = process.platform === 'win32';
 const DEFAULT_FLOW_APPS = 'code,devenv,intellij64,webstorm64,phpstorm64,pycharm64,goland64,rider64,rustrover64,windowsterminal,wt,conemu64,cmd,pwsh,powershell';
 
 /**
+ * 焦点 app/标题匹配（小写）：前台命中即视为「用户正盯着 VCP 窗口」。
+ * 双通道：dev 模式 Electron 进程名是 electron，打包后是 vcpchat；窗口标题兜底。
+ * 可用 PRESENCE_FOCUS_APPS / PRESENCE_FOCUS_TITLES 覆盖（逗号分隔）。
+ */
+const DEFAULT_FOCUS_APPS = ['vcpchat', 'electron'];
+const DEFAULT_FOCUS_TITLES = ['vcpchat'];
+
+/**
  * 固定无参 PowerShell 探针脚本。
  * ⚠️ 禁止把任何外部输入插值进此脚本（shell 红线）。
  * - [Console]::OutputEncoding=UTF8：防中文标题 GBK 乱码（S1 实测教训）。
@@ -114,6 +122,8 @@ function conf() {
     cacheTtlMs: envNum('PRESENCE_CACHE_TTL_MS', 8000, 1000, 300000),
     probeTimeoutMs: envNum('PRESENCE_PROBE_TIMEOUT_MS', 6000, 1500, 30000),
     flowApps: parseList(readEnv('PRESENCE_FLOW_APPS'), DEFAULT_FLOW_APPS.split(',')),
+    focusApps: parseList(readEnv('PRESENCE_FOCUS_APPS'), DEFAULT_FOCUS_APPS),
+    focusTitles: parseList(readEnv('PRESENCE_FOCUS_TITLES'), DEFAULT_FOCUS_TITLES),
     allowlist: parseList(readEnv('PRESENCE_APP_ALLOWLIST'), []),
     denylist: parseList(readEnv('PRESENCE_APP_DENYLIST'), []),
   };
@@ -181,6 +191,12 @@ function ingestRaw(raw, now = Date.now()) {
   const interactive = !!(raw && raw.interactive);
   const masked = !appRaw || isMaskedApp(appRaw, c);
   const title = masked ? '' : cleanTitle(raw.title, c.titleMaxLen);
+  // 焦点判定在掩码前用原始 appRaw 算布尔（不透出进程名，无隐私泄漏）；
+  // 但被 denylist/allowlist 掩掉的 app 不做焦点判定（掩码语义 = 不想知道它）
+  const focusApp = !masked && (
+    c.focusApps.includes(appRaw.toLowerCase()) ||
+    c.focusTitles.some(t => title.toLowerCase().includes(t))
+  );
   const osIdleMs = Number.isFinite(Number(raw && raw.osIdleMs)) && Number(raw.osIdleMs) >= 0 ? Number(raw.osIdleMs) : null;
   recordRecent({ at: now, app: appRaw || null, osIdleMs });
   const dwellMs = computeDwell(appRaw || null, now);
@@ -190,6 +206,7 @@ function ingestRaw(raw, now = Date.now()) {
     interactive,
     app: masked ? null : appRaw,
     title,
+    focusApp,
     osIdleMs,
     dwellMs,
     flowState,

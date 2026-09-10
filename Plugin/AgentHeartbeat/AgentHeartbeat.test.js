@@ -305,6 +305,38 @@ test('recordProactiveLog stores notifyLevel for offline catch-up', async () => {
   }
 });
 
+
+test('pushProactive echoes seq in payload when finite (诈尸修复 2026-09-10)', async () => {
+  let broadcasted = null;
+  const pm = { webSocketServer: { broadcast: (payload, target) => { broadcasted = { payload, target }; } } };
+  _test.setDepsForTest({ pluginManager: pm });
+  _test.pushProactive('I.R.I.S.', 'cursor echo', { scenario: 'spontaneous', runId: 'hb-seq-1', seq: 42 });
+  assert.equal(broadcasted.payload.data.seq, 42);
+  _test.pushProactive('I.R.I.S.', 'no seq');
+  assert.equal(broadcasted.payload.data.seq, undefined);
+  _test.pushProactive('I.R.I.S.', 'bad seq', { seq: '42x' });
+  assert.equal(broadcasted.payload.data.seq, undefined); // 非法 seq 不下发，旧客户端不受影响
+  _test.setDepsForTest({});
+});
+
+test('recordProactiveLog honors pre-allocated seq, push/ledger share one seq (诈尸修复)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-seq-'));
+  _test.setCfgForTest({ stateDir: tmpDir, proactiveLogCap: 10, agents: { 'I.R.I.S.': { enabled: true } } });
+  _test.setStateForTest('I.R.I.S.', { agentName: 'I.R.I.S.', proactiveLog: [] });
+  try {
+    _test.recordProactiveLog('I.R.I.S.', { seq: 42, runId: 'hb-seq-a', scenario: 'spontaneous', message: 'm' });
+    const pending = _test.getPendingSince(0);
+    assert.equal(pending.entries[0].seq, 42); // 不自增，与 WS 载荷同号
+    _test.recordProactiveLog('I.R.I.S.', { runId: 'hb-seq-b', scenario: 'x', message: 'm' }); // 缺省回退自增
+    const later = _test.getPendingSince(42);
+    assert.equal(later.entries.length, 1);
+    assert.ok(Number.isFinite(later.entries[0].seq) && later.entries[0].seq !== 42);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    _test.resetTestHarness();
+  }
+});
+
 // === 批3：事件驱动场景引擎测试 ===
 
 function baseState(overrides = {}) {
@@ -1399,5 +1431,86 @@ test('chaos silent action short-circuits to HEARTBEAT_OK in deliverProactive', a
     assert.equal(assistantCalled, false, 'silent must not invoke the model');
   } finally {
     resetChaosEnv();
+  }
+});
+
+// ---- 2026-09-06「你没理我」贴脸事故：焦点状态机 + 投递前影子守卫 ----
+
+test('evaluateEvents does NOT fire idle_nudge/spontaneous when focus is on VCP window', async () => {
+  // override.presence 只在 presenceEnabled 且 deps.userPresence 存在时被采纳（evaluateEvents 门控）
+  _test.setCfgForTest({ presenceEnabled: true });
+  _test.setDepsForTest({ userPresence: { probePresence: async () => null, detectEdges: () => ({ returnedFromAway: false }) } });
+  try {
+    const now = Date.now();
+    const res = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: {
+        zoneMinutes: 720, // 避开默认 time_node 窗口
+        shadow: { lastActivity: now - 100 * 60000, digest: '' },
+        presence: { ok: true, interactive: true, flowState: 'present', focusApp: true, osIdleMs: 60000, dwellMs: 0, degraded: false },
+      },
+    });
+    assert.notEqual(res.scenario, 'idle_nudge', 'focus on VCP window must suppress idle_nudge');
+    assert.notEqual(res.scenario, 'spontaneous', 'focus on VCP window must suppress spontaneous');
+  } finally {
+    _test.setCfgForTest({ presenceEnabled: false });
+    _test.setDepsForTest({});
+  }
+});
+
+test('evaluateEvents still fires idle_nudge with presence when focus is elsewhere', async () => {
+  _test.setCfgForTest({ presenceEnabled: true });
+  _test.setDepsForTest({ userPresence: { probePresence: async () => null, detectEdges: () => ({ returnedFromAway: false }) } });
+  try {
+    const now = Date.now();
+    const res = await _test.evaluateEvents({
+      name: 'I.R.I.S.', state: baseState(), now,
+      override: {
+        zoneMinutes: 720,
+        shadow: { lastActivity: now - 100 * 60000, digest: '' },
+        presence: { ok: true, interactive: true, flowState: 'present', focusApp: false, osIdleMs: 60000, dwellMs: 0, degraded: false },
+      },
+    });
+    assert.equal(res.scenario, 'idle_nudge', 'same presence without focus must still fire idle_nudge');
+  } finally {
+    _test.setCfgForTest({ presenceEnabled: false });
+    _test.setDepsForTest({});
+  }
+});
+
+test('run drops proactive when user becomes active between evaluate and deliver', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    // 影子 mock：评估期返回 T0（100 分钟前，idle_nudge 够格），守卫复查期返回 T0+10min（用户已回归）
+    const T0 = Date.now() - 100 * 60000;
+    let shadowCalls = 0;
+    const shadowMock = { getLastActivity: () => (shadowCalls++ === 0 ? T0 : T0 + 10 * 60000), getDigest: () => '' };
+    // broadcastThrow 哨兵：若守卫失效真的投递，会炸成 delivery_failed 而非 stale_dropped
+    const { pm } = mockManager({ proactiveText: '阿漂，在忙吗？♡', broadcastThrow: true });
+    _test.setDepsForTest({ pluginManager: pm, conversationShadow: shadowMock });
+    const r = await _test.run('I.R.I.S.', 'manual'); // 非 force：完整评估 + 守卫
+    assert.equal(r.status, 'stale_dropped');
+    const st = _test.getStateForTest('I.R.I.S.');
+    assert.equal(st.lastStatus, 'stale_dropped');
+    assert.equal(st.pendingDelivery, null);
+    assert.equal(st.proactiveCountToday || 0, 0, 'dropped message must not count toward daily cap');
+  } finally {
+    breakerTeardown(tmp);
+  }
+});
+
+test('run still delivers when shadow is unchanged between evaluate and deliver', async () => {
+  const tmp = breakerTmpDir();
+  try {
+    breakerSetup(tmp);
+    const T0 = Date.now() - 100 * 60000;
+    const shadowMock = { getLastActivity: () => T0, getDigest: () => '' };
+    const { pm } = mockManager({ proactiveText: '阿漂，在忙吗？♡', broadcastThrow: false });
+    _test.setDepsForTest({ pluginManager: pm, conversationShadow: shadowMock });
+    const r = await _test.run('I.R.I.S.', 'manual');
+    assert.equal(r.status, 'notified');
+  } finally {
+    breakerTeardown(tmp);
   }
 });

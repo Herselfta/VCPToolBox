@@ -746,7 +746,7 @@ function collectCandidates({ name, state, now, shadow, mood, presence, zmin, fir
   // idle_nudge
   if (cfg.idleEnabled && !override.disableIdle && shadow.lastActivity) {
     const idleMin = (now - shadow.lastActivity) / 60000;
-    if (idleMin >= cfg.idleThreshold && (!presence || presence.flowState !== 'away')) {
+    if (idleMin >= cfg.idleThreshold && (!presence || (presence.flowState !== 'away' && !presence.focusApp))) {
       const hit = tryFire('idle_nudge', `idle_${Math.floor(idleMin)}m`);
       if (hit) out.push({ key: hit, context: { shadow, idleMin, presence } });
     }
@@ -775,7 +775,7 @@ function collectCandidates({ name, state, now, shadow, mood, presence, zmin, fir
       );
       if (shift) {
         const hit = tryFire('mood_shift', `mood_${traj.currentLabel}_res${traj.residenceTurns}`);
-        if (hit) out.push({ key: hit, context: { mood, traj } });
+        if (hit) out.push({ key: hit, context: { mood, traj, shadow } });
       }
     }
     if (cfg.moodBrightEnabled) {
@@ -785,7 +785,7 @@ function collectCandidates({ name, state, now, shadow, mood, presence, zmin, fir
       );
       if (bright) {
         const hit = tryFire('mood_bright', `bright_${traj.currentLabel || 'mood'}_mom${Number(traj.momentum || 0).toFixed(2)}`);
-        if (hit) out.push({ key: hit, context: { mood, traj } });
+        if (hit) out.push({ key: hit, context: { mood, traj, shadow } });
       }
     }
   }
@@ -811,7 +811,7 @@ function collectCandidates({ name, state, now, shadow, mood, presence, zmin, fir
       const jittered = cfg.spontaneousInterval * 60000 * (1 + (Math.sin(now / 611953) % 0.6 - 0.3));
       enough = (now - last) >= jittered;
     }
-    if (enough && userIdle && (!presence || presence.flowState !== 'away')) {
+    if (enough && userIdle && (!presence || (presence.flowState !== 'away' && !presence.focusApp))) {
       const hit = tryFire('spontaneous', 'spontaneous');
       if (hit) out.push({ key: hit, context: { shadow, presence } });
     }
@@ -913,7 +913,7 @@ async function evaluateEvents({ name, state, now, override = {}, force = false, 
       const idleMin = (now - shadow.lastActivity) / 60000;
       if (idleMin >= cfg.idleThreshold) {
         // presence 在场判定：present/unknown（灰区）放行，away 拦下；探针不可用 → 原样放行
-        const present = !presence || presence.flowState !== 'away';
+        const present = !presence || (presence.flowState !== 'away' && !presence.focusApp);
         if (present) {
           const hit = tryFire('idle_nudge', `idle_${Math.floor(idleMin)}m`);
           if (hit) return { ...hit, context: { shadow, idleMin, presence } };
@@ -948,7 +948,7 @@ async function evaluateEvents({ name, state, now, override = {}, force = false, 
       );
       if (shift) {
         const hit = tryFire('mood_shift', `mood_${traj.currentLabel}_res${traj.residenceTurns}`);
-        if (hit) return { ...hit, context: { mood, traj } };
+        if (hit) return { ...hit, context: { mood, traj, shadow } };
       }
     }
     // 正向高涨：趋势转明亮 / 动量上行且正性+唤醒双高（活人感的一半是分享欲）
@@ -959,7 +959,7 @@ async function evaluateEvents({ name, state, now, override = {}, force = false, 
       );
       if (bright) {
         const hit = tryFire('mood_bright', `bright_${traj.currentLabel || 'mood'}_mom${Number(traj.momentum || 0).toFixed(2)}`);
-        if (hit) return { ...hit, context: { mood, traj } };
+        if (hit) return { ...hit, context: { mood, traj, shadow } };
       }
     }
   }
@@ -989,7 +989,7 @@ async function evaluateEvents({ name, state, now, override = {}, force = false, 
       enough = (now - last) >= jittered;
     }
     // 批 06：与 idle_nudge 同款在场修正——人离开电脑（away）时不自发搭话
-    if (enough && userIdle && (!presence || presence.flowState !== 'away')) {
+    if (enough && userIdle && (!presence || (presence.flowState !== 'away' && !presence.focusApp))) {
       const hit = tryFire('spontaneous', 'spontaneous');
       if (hit) return { ...hit, context: { shadow, presence } };
     }
@@ -1362,6 +1362,10 @@ function pushProactive(agentName, message, opts = {}) {
       // 缺省/未知级别前端回退 toast，向后兼容旧客户端。
       notifyLevel: NOTIFY_LEVELS.includes(opts.notifyLevel) ? opts.notifyLevel : 'toast',
       ...(opts.runId ? { runId: opts.runId } : {}),
+      // 诈尸修复（2026-09-10）：seq 随载荷下发，VCPChat 实时收到即推进本地补发游标。
+      // 否则游标只在重启 fetchPending 时落盘，实时已收的消息滞留游标之外——
+      // 用户手动删除后 runId 随 history 消失，重启补发把已删消息当未投递复活。旧客户端忽略此字段。
+      ...(Number.isFinite(opts.seq) ? { seq: opts.seq } : {}),
       timestamp: new Date().toISOString(),
     },
   };
@@ -1397,10 +1401,11 @@ function nextProactiveSeq() {
  * 把一条已成功推送的主动消息记入环形账本（随 saveState 落盘）。
  * 供 GET /v1/heartbeat/pending 补齐离线期间的投递（runId 去重由客户端收口）。
  */
-function recordProactiveLog(name, { runId, scenario, message, notifyLevel }) {
+function recordProactiveLog(name, { runId, scenario, message, notifyLevel, seq }) {
   const st = stateFor(name);
   st.proactiveLog = [...(st.proactiveLog || []), {
-    seq: nextProactiveSeq(), runId, agentName: name, scenario,
+    // 诈尸修复（2026-09-10）：复用推送前分配的 seq（与 WS 载荷同号），缺省时自增（兼容旧调用）
+    seq: Number.isFinite(seq) ? seq : nextProactiveSeq(), runId, agentName: name, scenario,
     message: String(message || '').slice(0, cfg.maxNotification),
     // 批7-E：级别入账本，离线补发（GET /v1/heartbeat/pending）随条目下发，补发不降级为 toast
     notifyLevel: NOTIFY_LEVELS.includes(notifyLevel) ? notifyLevel : 'toast',
@@ -1545,23 +1550,36 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
       try { await maybeGenerateSeed(name); } catch (seedErr) { console.error(`[AgentHeartbeat] maybeGenerateSeed failed (non-fatal):`, seedErr); }
     }
     if (state.pendingDelivery?.message) {
-      try {
-        // 批5-D：重试与正常投递同路径（话题注入），不再降级成通知条
-        // 批7-E：重试沿用首次算好的 notifyLevel（pendingDelivery 内暂存）
-        await pushProactive(name, state.pendingDelivery.message, { scenario: state.pendingDelivery.scenario, runId: state.pendingDelivery.runId, notifyLevel: state.pendingDelivery.notifyLevel });
-        recordProactiveLog(name, { runId: state.pendingDelivery.runId, scenario: state.pendingDelivery.scenario, message: state.pendingDelivery.message, notifyLevel: state.pendingDelivery.notifyLevel });
-      } catch (error) {
-        error.deliveryFailure = true;
-        throw error;
+      // 投递守卫·重试路径（2026-09-06「你没理我」贴脸事故）：上次投递失败后影子若有新互动
+      // （用户已回归/已回应），挂起的旧主动消息已过期 → 丢弃不补发。ε=1s 抵御同值重读的毫秒漂移。
+      const failedAtMs = Date.parse(state.pendingDelivery.failedAt || '') || 0;
+      let retryFresh = null;
+      try { retryFresh = shadowFor(name); } catch (_) { retryFresh = null; }
+      if (retryFresh?.lastActivity && retryFresh.lastActivity - failedAtMs > 1000) {
+        console.log(`[AgentHeartbeat] pendingDelivery dropped (user active since failure): name=${name} failedAt=${state.pendingDelivery.failedAt}`);
+        state.pendingDelivery = null;
+        state.lastStatus = 'stale_dropped';
+        state.lastError = null;
+        stClosed();
+      } else {
+        try {
+          // 批5-D：重试与正常投递同路径（话题注入），不再降级成通知条
+          // 批7-E：重试沿用首次算好的 notifyLevel（pendingDelivery 内暂存）
+          await pushProactive(name, state.pendingDelivery.message, { scenario: state.pendingDelivery.scenario, runId: state.pendingDelivery.runId, notifyLevel: state.pendingDelivery.notifyLevel, seq: state.pendingDelivery.seq });
+          recordProactiveLog(name, { seq: state.pendingDelivery.seq, runId: state.pendingDelivery.runId, scenario: state.pendingDelivery.scenario, message: state.pendingDelivery.message, notifyLevel: state.pendingDelivery.notifyLevel });
+        } catch (error) {
+          error.deliveryFailure = true;
+          throw error;
+        }
+        state.lastNotificationHash = state.pendingDelivery.hash;
+        state.lastNotificationAt = new Date().toISOString();
+        state.lastSummary = state.pendingDelivery.message;
+        state.pendingDelivery = null;
+        state.lastStatus = 'notified';
+        state.consecutiveFailures = 0;
+        state.lastError = null;
+        stClosed();
       }
-      state.lastNotificationHash = state.pendingDelivery.hash;
-      state.lastNotificationAt = new Date().toISOString();
-      state.lastSummary = state.pendingDelivery.message;
-      state.pendingDelivery = null;
-      state.lastStatus = 'notified';
-      state.consecutiveFailures = 0;
-      state.lastError = null;
-      stClosed();
     } else {
       // 事件驱动：评估命中哪类主动场景；未命中则静默（心跳本分就是不在不该打扰时打扰）
       // 手动触发（force=true）强制走 spontaneous，保证立即巡检必有输出。
@@ -1582,43 +1600,60 @@ async function run(name, reason = 'interval', force = false, requestedRunId = nu
           state.lastStatus = 'ok_noop';
           state.lastError = null;
           stClosed();
-        } else if (state.lastNotificationHash === hash(text)) {
-          state.lastStatus = 'deduped';
-          state.lastError = null;
-          stClosed();
         } else {
-          const message = trim(text, cfg.maxNotification);
-          // 批7-E：按场景算通知级别；批 06：心流在场一律压成 silent；批 07：动作调制（presence_quip→silent 等）
-          const notifyLevel = notifyLevelFor(scenario, {
-            inDeepFlow: !!(context.presence && context.presence.flowState === 'deep_flow'),
-            action: result.action,
-          });
-          try {
-            await pushProactive(name, message, { scenario, runId, notifyLevel });
-          } catch (error) {
-            state.pendingDelivery = { message, hash: hash(text), scenario, runId, notifyLevel, failedAt: new Date().toISOString() };
-            error.deliveryFailure = true;
-            throw error;
+          // 投递守卫·主路径（2026-09-06「你没理我」贴脸事故）：评估→LLM 生成期间（可达数十秒）
+          // 影子若有新互动，说明用户已回归，本条消息已过期 → 静默丢弃，
+          // 绝不让他刚发完消息就收到「你怎么不理我」。ε=1s 抵御同值重读漂移；force 手动巡检必出结果，不走此守卫。
+          const baseline = context.shadow?.lastActivity ?? 0;
+          let freshShadow = null;
+          try { freshShadow = shadowFor(name); } catch (_) { freshShadow = null; }
+          const staleDrop = !force && freshShadow?.lastActivity && freshShadow.lastActivity - baseline > 1000;
+          if (staleDrop) console.log(`[AgentHeartbeat] proactive dropped (user active since evaluate): name=${name} scenario=${scenario}`);
+          if (!staleDrop && state.lastNotificationHash === hash(text)) {
+            state.lastStatus = 'deduped';
+            state.lastError = null;
+            stClosed();
+          } else if (staleDrop) {
+            state.lastStatus = 'stale_dropped';
+            state.lastSummary = '';
+            state.lastError = null;
+            stClosed();
+          } else {
+            const message = trim(text, cfg.maxNotification);
+            // 批7-E：按场景算通知级别；批 06：心流在场一律压成 silent；批 07：动作调制（presence_quip→silent 等）
+            const notifyLevel = notifyLevelFor(scenario, {
+              inDeepFlow: !!(context.presence && context.presence.flowState === 'deep_flow'),
+              action: result.action,
+            });
+            // 诈尸修复（2026-09-10）：seq 在推送前分配，WS 载荷与账本同号下发
+            const seq = nextProactiveSeq();
+            try {
+              await pushProactive(name, message, { scenario, runId, notifyLevel, seq });
+            } catch (error) {
+              state.pendingDelivery = { message, hash: hash(text), scenario, runId, notifyLevel, seq, failedAt: new Date().toISOString() };
+              error.deliveryFailure = true;
+              throw error;
+            }
+            recordProactiveLog(name, { seq, runId, scenario, message, notifyLevel });
+            const now = Date.now();
+            state.lastNotificationHash = hash(text);
+            state.lastNotificationAt = new Date(now).toISOString();
+            state.lastProactiveAt = now;
+            // 冷却键与 tryFire 的 coolKey 映射一致：mood_bright 写 mood_shift（共享冷却池）
+            const firedKey = scenario === 'mood_bright' ? 'mood_shift' : scenario;
+            state.lastScenarioFiredAt = { ...(state.lastScenarioFiredAt || {}), [firedKey]: now };
+            if (scenario === 'reply_followup' && state.replyThreads?.[name]) {
+              state.replyThreads[name].followUpSent = true;
+            }
+            const today = new Date(now).toDateString();
+            if (state.proactiveDay !== today) { state.proactiveDay = today; state.proactiveCountToday = 0; }
+            state.proactiveCountToday = (state.proactiveCountToday || 0) + 1;
+            state.pendingDelivery = null;
+            state.lastStatus = 'notified';
+            state.consecutiveFailures = 0;
+            state.lastError = null;
+            stClosed();
           }
-          recordProactiveLog(name, { runId, scenario, message, notifyLevel });
-          const now = Date.now();
-          state.lastNotificationHash = hash(text);
-          state.lastNotificationAt = new Date(now).toISOString();
-          state.lastProactiveAt = now;
-          // 冷却键与 tryFire 的 coolKey 映射一致：mood_bright 写 mood_shift（共享冷却池）
-          const firedKey = scenario === 'mood_bright' ? 'mood_shift' : scenario;
-          state.lastScenarioFiredAt = { ...(state.lastScenarioFiredAt || {}), [firedKey]: now };
-          if (scenario === 'reply_followup' && state.replyThreads?.[name]) {
-            state.replyThreads[name].followUpSent = true;
-          }
-          const today = new Date(now).toDateString();
-          if (state.proactiveDay !== today) { state.proactiveDay = today; state.proactiveCountToday = 0; }
-          state.proactiveCountToday = (state.proactiveCountToday || 0) + 1;
-          state.pendingDelivery = null;
-          state.lastStatus = 'notified';
-          state.consecutiveFailures = 0;
-          state.lastError = null;
-          stClosed();
         }
       }
     }
