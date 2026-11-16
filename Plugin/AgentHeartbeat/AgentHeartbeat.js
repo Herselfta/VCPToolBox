@@ -1383,17 +1383,31 @@ function pushProactive(agentName, message, opts = {}) {
  * 跨 agent 全局递增，作为客户端拉取差集的单调游标。
  * 同步原子写：读改写必须无竞态（每条投递一次，开销可忽略）。
  */
-function nextProactiveSeq() {
-  const file = path.join(cfg.stateDir, 'proactive-seq.json');
+function _readProactiveSeq(file) {
   let seq = 0;
   try { seq = JSON.parse(fs.readFileSync(file, 'utf8')).seq || 0; } catch (_) {}
-  seq = Number.isFinite(seq) ? seq + 1 : 1;
+  return Number.isFinite(seq) ? seq : 0;
+}
+
+function _writeProactiveSeq(file, seq) {
   try {
     fs.mkdirSync(cfg.stateDir, { recursive: true });
     const tmp = `${file}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify({ seq }));
     fs.renameSync(tmp, file);
   } catch (_) {}
+}
+
+function nextProactiveSeq() {
+  const file = path.join(cfg.stateDir, 'proactive-seq.json');
+  const seq = _readProactiveSeq(file) + 1;
+  _writeProactiveSeq(file, seq);
+  return seq;
+}
+
+function advanceProactiveSeq(seq) {
+  const file = path.join(cfg.stateDir, 'proactive-seq.json');
+  if (seq > _readProactiveSeq(file)) _writeProactiveSeq(file, seq);
   return seq;
 }
 
@@ -1405,7 +1419,7 @@ function recordProactiveLog(name, { runId, scenario, message, notifyLevel, seq }
   const st = stateFor(name);
   st.proactiveLog = [...(st.proactiveLog || []), {
     // 诈尸修复（2026-09-10）：复用推送前分配的 seq（与 WS 载荷同号），缺省时自增（兼容旧调用）
-    seq: Number.isFinite(seq) ? seq : nextProactiveSeq(), runId, agentName: name, scenario,
+    seq: Number.isFinite(seq) ? advanceProactiveSeq(seq) : nextProactiveSeq(), runId, agentName: name, scenario,
     message: String(message || '').slice(0, cfg.maxNotification),
     // 批7-E：级别入账本，离线补发（GET /v1/heartbeat/pending）随条目下发，补发不降级为 toast
     notifyLevel: NOTIFY_LEVELS.includes(notifyLevel) ? notifyLevel : 'toast',
