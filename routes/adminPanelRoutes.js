@@ -116,6 +116,7 @@ module.exports = function (
   mount("/", "toolCallRecords"); // Handles /tool-call-records/*
   mount("/", "heartbeat"); // Handles /heartbeat/*
   mount("/", "providers"); // Handles /providers
+  mount("/", "jevRegistry"); // Handles /jev/registry/* (JEV 第三方注册表只读调试，实验)
 
   return adminApiRouter;
 };

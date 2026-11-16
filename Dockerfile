@@ -1,7 +1,7 @@
 # =================================================================
 # Stage 1: Build Stage - 用于编译和安装所有依赖
 # =================================================================
-FROM node:20-alpine AS build
+FROM node:22-alpine AS build
 
 # 设置工作目录
 WORKDIR /usr/src/app
@@ -49,13 +49,14 @@ RUN pip3 install --no-cache-dir --break-system-packages --target=/usr/src/app/py
 # 编译 Rust N-API 向量引擎 (vexus-lite)
 # 关键：把 Rust 子项目单独 COPY 并提前编译，让 Docker layer cache 能复用编译产物。
 # 这样 README、插件、图片、普通 JS 文件变更时，不会触发 Rust 全量重编；
-# 只有 rust-vexus-lite/package.json、Cargo.toml、build.rs、src/** 变化才会失效。
+# 只有 rust-vexus-lite/package.json、Cargo.toml、build.rs、src/**、crates/** 变化才会失效。
 # 仓库内 commit 的预编译 .node 仅作为 node 直跑用户的兜底，镜像必须以源码现编产物为准。
 # =================================================================
 COPY rust-vexus-lite/package.json ./rust-vexus-lite/package.json
 COPY rust-vexus-lite/Cargo.toml ./rust-vexus-lite/Cargo.toml
 COPY rust-vexus-lite/build.rs ./rust-vexus-lite/build.rs
 COPY rust-vexus-lite/src ./rust-vexus-lite/src
+COPY rust-vexus-lite/crates ./rust-vexus-lite/crates
 
 RUN echo ">>> Building rust-vexus-lite native addon..." && \
     cd rust-vexus-lite && \
@@ -105,7 +106,7 @@ RUN find Plugin -name package.json -exec sh -c ' \
 # =================================================================
 # Stage 2: Production Stage - 最终的轻量运行环境
 # =================================================================
-FROM node:20-alpine
+FROM node:22-alpine
 
 # 设置工作目录
 WORKDIR /usr/src/app
@@ -131,7 +132,7 @@ ENV PYTHONPATH=/usr/src/app/pydeps
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
 
 # 设置时区：依赖于运行时传入的 TZ 环境变量（例如 docker-compose.yml 中的配置）。
-# 基础镜像 node:20-alpine 已安装 tzdata，运行时设置 TZ 即可生效。
+# 基础镜像 node:22-alpine 已安装 tzdata，运行时设置 TZ 即可生效。
 
 # 从构建阶段复制应用代码和 node_modules
 COPY --from=build /usr/src/app/node_modules ./node_modules

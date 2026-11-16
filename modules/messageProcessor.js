@@ -1,12 +1,41 @@
 // modules/messageProcessor.js
-const fs = require('fs').promises;
+const fsSync = require('fs');
+const fs = fsSync.promises;
 const path = require('path');
+const { resultPath } = require('./asyncResultStore');
+const { assertSafePath } = require('./safeFilePath');
+
+const warnedMissingVarTarKeys = new Set();
+let cachedExampleVarTarKeys = null;
+
+function getKnownExampleVarTarKeys() {
+    if (cachedExampleVarTarKeys) {
+        return cachedExampleVarTarKeys;
+    }
+    const keys = new Set();
+    try {
+        const examplePath = path.join(__dirname, '..', 'config.env.example');
+        if (fsSync.existsSync(examplePath)) {
+            const raw = fsSync.readFileSync(examplePath, 'utf8');
+            const matches = raw.match(/^[ \t]*#?[ \t]*((?:Var|Tar)[A-Za-z0-9_]*)[ \t]*=/gm) || [];
+            for (const line of matches) {
+                const m = line.match(/((?:Var|Tar)[A-Za-z0-9_]*)/);
+                if (m) keys.add(m[1]);
+            }
+        }
+    } catch (_) {
+        // ignore read error
+    }
+    cachedExampleVarTarKeys = keys;
+    return cachedExampleVarTarKeys;
+}
 const lunarCalendar = require('chinese-lunar-calendar');
 const agentManager = require('./agentManager.js'); // 引入新的Agent管理器
 const tvsManager = require('./tvsManager.js'); // 引入新的TVS管理器
 const toolboxManager = require('./toolboxManager.js');
 const dynamicToolRegistry = require('./dynamicToolRegistry.js');
 const sarPromptManager = require('./sarPromptManager.js');
+const jevFoldFilter = require('./jevFoldFilter.js'); // 折叠级联第二阶段：embedding 出候选后由 Jev 再筛一次
 
 const DEFAULT_TIMEZONE = process.env.DEFAULT_TIMEZONE || 'Asia/Shanghai';
 const REPORT_TIMEZONE = process.env.REPORT_TIMEZONE || DEFAULT_TIMEZONE; // 用于控制 AI 报告的时间，默认回退到根目录 config.env 的 DEFAULT_TIMEZONE
@@ -38,6 +67,62 @@ function escapeRegExp(value) {
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * 将 generated_lists 中的 `文件名.ext|文件名.ext` 压缩为供 AI 阅读的扩展名分组格式。
+ * 磁盘格式和前端 API 契约保持不变，仅减少提示词中重复扩展名产生的 token。
+ *
+ * 示例：
+ * 开心.jpg|难过.jpg|鼓掌.png
+ * ->
+ * .jpg表情:开心|难过
+ * .png表情:鼓掌
+ */
+function formatEmojiListForPrompt(rawList) {
+    if (typeof rawList !== 'string' || !rawList.trim()) {
+        return '';
+    }
+
+    const groups = new Map();
+    const ungrouped = [];
+
+    for (const rawFileName of rawList.split('|')) {
+        const fileName = rawFileName.trim();
+        if (!fileName) continue;
+
+        const extension = path.extname(fileName).toLowerCase();
+        if (!extension || extension === '.') {
+            ungrouped.push(fileName);
+            continue;
+        }
+
+        const baseName = fileName.slice(0, -path.extname(fileName).length);
+        if (!groups.has(extension)) {
+            groups.set(extension, []);
+        }
+        groups.get(extension).push(baseName);
+    }
+
+    const lines = [...groups.entries()]
+        .sort(([leftExtension], [rightExtension]) => leftExtension.localeCompare(rightExtension))
+        .map(([extension, names]) => {
+            names.sort((left, right) => left.localeCompare(right, 'zh-Hans-CN', {
+                numeric: true,
+                sensitivity: 'base'
+            }));
+            return `${extension}表情:${names.join('|')}`;
+        });
+
+    if (ungrouped.length > 0) {
+        ungrouped.sort((left, right) => left.localeCompare(right, 'zh-Hans-CN', {
+            numeric: true,
+            sensitivity: 'base'
+        }));
+        lines.push(`其他表情:${ungrouped.join('|')}`);
+    }
+
+    return lines.join('\n');
+}
+
 function replaceFirstAliasPlaceholder(text, alias, replacementText, prefix = '') {
     const escapedAlias = escapeRegExp(alias);
     const escapedPrefix = prefix ? `${escapeRegExp(prefix)}:` : '';
@@ -45,6 +130,20 @@ function replaceFirstAliasPlaceholder(text, alias, replacementText, prefix = '')
     let hasReplacedFirst = false;
 
     return String(text).replace(aliasPlaceholderRegex, () => {
+        if (hasReplacedFirst) {
+            return '';
+        }
+        hasReplacedFirst = true;
+        return replacementText;
+    });
+}
+
+function replaceFirstPlaceholder(text, placeholderWithBrackets, replacementText) {
+    const escaped = escapeRegExp(placeholderWithBrackets);
+    const regex = new RegExp(escaped, 'g');
+    let hasReplacedFirst = false;
+
+    return String(text).replace(regex, () => {
         if (hasReplacedFirst) {
             return '';
         }
@@ -143,7 +242,16 @@ function findLastRealUserMessage(messages, options = {}) {
     return { index: -1, rawContent: '', sanitizedContent: '' };
 }
 
+function throwIfContextAborted(context) {
+    if (context?.signal?.aborted) {
+        const abortErr = new Error('Message preprocessing aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+}
+
 async function resolveAllVariables(text, model, role, context, processingStack = new Set()) {
+    throwIfContextAborted(context);
     if (text == null) return '';
     let processedText = String(text);
 
@@ -186,7 +294,7 @@ async function resolveAllVariables(text, model, role, context, processingStack =
                 if (processingStack.has(alias)) {
                     console.error(`[AgentManager] Circular dependency detected! Stack: [${[...processingStack].join(' -> ')} -> ${alias}]`);
                     const errorMessage = `[Error: Circular agent reference detected for '${alias}']`;
-                    processedText = processedText.replaceAll(`{{${alias}}}`, errorMessage).replaceAll(`{{agent:${alias}}}`, errorMessage);
+                    processedText = processedText.replaceAll(`{{${alias}}}`, () => errorMessage).replaceAll(`{{agent:${alias}}}`, () => errorMessage);
                     continue;
                 }
 
@@ -196,10 +304,9 @@ async function resolveAllVariables(text, model, role, context, processingStack =
                 const resolvedAgentContent = await resolveAllVariables(agentContent, model, role, context, processingStack);
                 processingStack.delete(alias);
 
-                // 替换两种可能的Agent占位符格式
-                processedText = processedText.replaceAll(`{{${alias}}}`, resolvedAgentContent);
-                processedText = processedText.replaceAll(`{{agent:${alias}}}`, resolvedAgentContent);
-
+                // 替换两种可能的Agent占位符格式（使用函数替换防止 $` / $$ 展开）
+                processedText = processedText.replaceAll(`{{${alias}}}`, () => resolvedAgentContent);
+                processedText = processedText.replaceAll(`{{agent:${alias}}}`, () => resolvedAgentContent);
                 // 标记此 Agent 已被展开，后续消息中的任何 Agent 占位符都将被忽略
                 context.expandedAgentName = alias;
             }
@@ -224,19 +331,24 @@ async function resolveAllVariables(text, model, role, context, processingStack =
                 if (processingStack.has(stackKey)) {
                     const errorMessage = `[Error: Circular toolbox reference detected for '${alias}']`;
                     processedText = processedText
-                        .replaceAll(`{{${alias}}}`, errorMessage)
-                        .replaceAll(`{{toolbox:${alias}}}`, errorMessage);
+                        .replaceAll(`{{${alias}}}`, () => errorMessage)
+                        .replaceAll(`{{toolbox:${alias}}}`, () => errorMessage);
                     continue;
                 }
 
+                throwIfContextAborted(context);
                 processingStack.add(stackKey);
-                const foldObj = await toolboxManager.getFoldObject(alias);
-                const expandedText = await resolveDynamicFoldProtocol(
-                    foldObj,
-                    context,
-                    `{{${alias}}}`
-                );
-                processingStack.delete(stackKey);
+                let expandedText;
+                try {
+                    const foldObj = await toolboxManager.getFoldObject(alias);
+                    expandedText = await resolveDynamicFoldProtocol(
+                        foldObj,
+                        context,
+                        `{{${alias}}}`
+                    );
+                } finally {
+                    processingStack.delete(stackKey);
+                }
 
                 processedText = replaceFirstAliasPlaceholder(processedText, alias, expandedText, 'toolbox');
 
@@ -409,7 +521,8 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
                 }
             }
 
-            return await ragPlugin.getSingleEmbeddingCached(text);
+            throwIfContextAborted(context);
+            return await ragPlugin.getSingleEmbeddingCached(text, { signal: context?.signal });
         };
 
         // 🌟 DynamicFold 批量获取上下文向量：user/ai 意图文本合并成一次 getBatchEmbeddingsCached 请求，
@@ -445,13 +558,14 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
             if (vectorCache.has(key)) return vectorCache.get(key);
 
             let descVector = null;
+            throwIfContextAborted(context);
             if (ragPlugin.vectorDBManager && typeof ragPlugin.vectorDBManager.getPluginDescriptionVector === 'function') {
                 descVector = await ragPlugin.vectorDBManager.getPluginDescriptionVector(
                     key,
-                    ragPlugin.getSingleEmbeddingCached.bind(ragPlugin)
+                    descText => ragPlugin.getSingleEmbeddingCached(descText, { signal: context?.signal })
                 );
             } else {
-                descVector = await ragPlugin.getSingleEmbeddingCached(key);
+                descVector = await ragPlugin.getSingleEmbeddingCached(key, { signal: context?.signal });
             }
             vectorCache.set(key, descVector);
             return descVector;
@@ -505,7 +619,7 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
         }
 
         const getThreshold = (block) => Number.isFinite(Number(block.threshold)) ? Number(block.threshold) : 0;
-        const includedContents = [];
+        const includedEntries = []; // 保持展开顺序：{ content, description }，description 为空串表示 legacy 区块
         let hiddenBlocksCount = 0;
 
         const legacyBlocks = blocks.filter(block => !(typeof block.description === 'string' && block.description.trim()));
@@ -528,7 +642,7 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
 
             if (!description) {
                 if (activeLegacyBlocks.has(block)) {
-                    includedContents.push(content);
+                    includedEntries.push({ content, description: '' });
                 } else {
                     hiddenBlocksCount += 1;
                 }
@@ -542,13 +656,80 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
             }
 
             if (sim >= threshold) {
-                includedContents.push(content);
+                includedEntries.push({ content, description });
             } else {
                 hiddenBlocksCount += 1;
             }
         }
 
-        let combinedContent = includedContents.filter(Boolean).join('\n\n---\n\n');
+        // --- Jev 级联第二阶段 ---
+        // embedding 阈值只负责"别漏"，Jev 负责"别滥"：仅从已展开的候选里移除，绝不新增。
+        // 任何失败（未配置/超时/网络/响应异常）都原样保留 embedding 的结果。
+        // 注意：此处必须自行兜住异常，否则会冒泡到外层 catch 把整个折叠退化成 fallbackBlock。
+        const droppedEntryIndices = new Set();
+        const descEntries = includedEntries
+            .map((entry, index) => ({ entry, index }))
+            .filter(item => item.entry.description);
+
+        if (descEntries.length > 0 && jevFoldFilter.isEnabled()) {
+            // 把本轮之前的对话（时间升序）一并交给 Jev：像“第二个改成红色”这种指涉型消息
+            // 单看没有信息量，会整体压低概率并错砍区块。取多少条、每条截多长由模块配置决定，
+            // 这里只多备一点余量（12 条）供其裁剪；embedding 那侧本来就用 user+AI 混合向量。
+            const recentMessages = [];
+            for (let i = lastUserMessage.index - 1; i >= 0 && recentMessages.length < 12; i--) {
+                const m = contextMessages[i];
+                if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+                const text = extractTextFromMessageContent(m.content);
+                if (!text || !text.trim()) continue;
+                recentMessages.unshift({ role: m.role, text: text.trim() });
+            }
+            try {
+                const decision = await jevFoldFilter.filterCandidates({
+                    userContent,
+                    recentMessages,
+                    candidates: descEntries.map(item => ({
+                        description: item.entry.description,
+                        content: item.entry.content
+                    })),
+                    signal: context?.signal,
+                    debug: Boolean(context.DEBUG_MODE),
+                    placeholderKey
+                });
+
+                if (decision.applied && Array.isArray(decision.droppedIndices) && decision.droppedIndices.length > 0) {
+                    for (const droppedInCandidates of decision.droppedIndices) {
+                        const mapped = descEntries[droppedInCandidates];
+                        if (mapped) droppedEntryIndices.add(mapped.index);
+                    }
+                    if (context.DEBUG_MODE) {
+                        console.log(
+                            `[DynamicFold] ${placeholderKey} Jev 二次过滤(${decision.reason})：` +
+                            `候选 ${descEntries.length} → 折叠 ${droppedEntryIndices.size} / ` +
+                            `intent=${typeof decision.intent === 'number' ? decision.intent.toFixed(3) : '?'}` +
+                            `${decision.cached ? ' / 复用本轮缓存' : ''}`
+                        );
+                    }
+                } else if (context.DEBUG_MODE && !decision.applied) {
+                    console.log(`[DynamicFold] ${placeholderKey} Jev 二次过滤未生效: ${decision.reason}`);
+                }
+            } catch (e) {
+                if (e?.name === 'AbortError' || context?.signal?.aborted) {
+                    throwIfContextAborted(context);
+                    throw e;
+                }
+                droppedEntryIndices.clear();
+                if (context.DEBUG_MODE) {
+                    console.log(`[DynamicFold] ${placeholderKey} Jev 二次过滤异常，保留 embedding 结果: ${e && e.message}`);
+                }
+            }
+        }
+
+        const keptContents = includedEntries
+            .filter((entry, index) => !droppedEntryIndices.has(index))
+            .map(entry => entry.content);
+        hiddenBlocksCount += droppedEntryIndices.size;
+
+        let combinedContent = keptContents.filter(Boolean).join('\n\n---\n\n');
         if (!combinedContent) {
             combinedContent = fallbackBlock.content;
         }
@@ -559,11 +740,33 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
 
         return combinedContent;
     } catch (e) {
+        if (e?.name === 'AbortError' || context?.signal?.aborted) {
+            throwIfContextAborted(context);
+            throw e;
+        }
         console.error(`[DynamicFold] 处理动态折叠时发生异常 (${placeholderKey}):`, e.message);
         return fallbackBlock.content;
     }
 }
 
+function applySingleDetectorRule(text, rule) {
+    if (typeof rule?.detector !== 'string' || rule.detector.length === 0 || typeof rule?.output !== 'string') {
+        return text;
+    }
+
+    // 支持 /pattern/flags 正则表达式语法
+    const regexMatch = rule.detector.match(/^\/(.+)\/([dgimsuvy]*)$/s);
+    if (regexMatch) {
+        try {
+            const regex = new RegExp(regexMatch[1], regexMatch[2]);
+            return text.replace(regex, rule.output);
+        } catch (e) {
+            console.warn(`[Detector] 无效的正则表达式: ${rule.detector}，回退为普通字符串替换`);
+        }
+    }
+
+    return text.replaceAll(rule.detector, () => rule.output);
+}
 function applyDetectorRules(text, role, context = {}) {
     const { detectors = [], superDetectors = [] } = context;
     if (text == null) return '';
@@ -572,16 +775,12 @@ function applyDetectorRules(text, role, context = {}) {
 
     if (role === 'system') {
         for (const rule of detectors) {
-            if (typeof rule.detector === 'string' && rule.detector.length > 0 && typeof rule.output === 'string') {
-                processedText = processedText.replaceAll(rule.detector, rule.output);
-            }
+            processedText = applySingleDetectorRule(processedText, rule);
         }
     }
 
     for (const rule of superDetectors) {
-        if (typeof rule.detector === 'string' && rule.detector.length > 0 && typeof rule.output === 'string') {
-            processedText = processedText.replaceAll(rule.detector, rule.output);
-        }
+        processedText = applySingleDetectorRule(processedText, rule);
     }
 
     return processedText;
@@ -613,6 +812,93 @@ function applyDetectorsToMessages(messages, context = {}) {
     });
 }
 
+async function injectStaticPluginPlaceholders(text, context = {}) {
+    const { pluginManager, DEBUG_MODE } = context;
+    if (text == null) return '';
+
+    let processedText = String(text);
+    const staticFoldMode = extractStaticFoldMode(processedText);
+    processedText = removeStaticFoldModePlaceholders(processedText);
+
+    if (!pluginManager || typeof pluginManager.getAllPlaceholderValues !== 'function') {
+        return processedText;
+    }
+
+    const staticPlaceholderValues = pluginManager.getAllPlaceholderValues();
+    if (!staticPlaceholderValues || staticPlaceholderValues.size === 0) {
+        return processedText;
+    }
+
+    for (const [placeholder, entry] of staticPlaceholderValues.entries()) {
+        // 只处理当前文本实际包含的占位符，避免无效的动态折叠计算。
+        const fullPlaceholder = `{{${placeholder}}}`;
+        if (!processedText.includes(fullPlaceholder)) {
+            continue;
+        }
+
+        // 🔒 静态占位符去重：跨消息只展开一次
+        if (context.expandedStaticPlaceholders && context.expandedStaticPlaceholders.has(placeholder)) {
+            if (DEBUG_MODE) {
+                console.log(`[StaticFold] 静态占位符 ${fullPlaceholder} 已在之前消息中展开，跳过重复展开`);
+            }
+            processedText = processedText.replaceAll(fullPlaceholder, '');
+            continue;
+        }
+
+        let valueToInject = entry;
+        if (typeof entry === 'object' && entry !== null && entry.hasOwnProperty('value')) {
+            valueToInject = entry.value;
+        }
+
+        if (typeof valueToInject === 'object' && valueToInject !== null && valueToInject.vcp_dynamic_fold) {
+            if (staticFoldMode === 'lite') {
+                valueToInject = resolveStaticFoldLite(valueToInject);
+                if (DEBUG_MODE) console.log(`[StaticFold] ${placeholder} 使用 Lite 模式，跳过语义向量判定。`);
+            } else if (staticFoldMode === 'full') {
+                valueToInject = resolveStaticFoldFull(valueToInject);
+                if (DEBUG_MODE) console.log(`[StaticFold] ${placeholder} 使用 Full 模式，跳过语义向量判定。`);
+            } else {
+                valueToInject = await resolveDynamicFoldProtocol(valueToInject, context, placeholder);
+            }
+        }
+
+        const replacement = valueToInject || `[${placeholder} 信息不可用]`;
+        processedText = replaceFirstPlaceholder(processedText, fullPlaceholder, replacement);
+
+        if (context.expandedStaticPlaceholders) {
+            context.expandedStaticPlaceholders.add(placeholder);
+        }
+    }
+
+    return processedText;
+}
+
+async function injectStaticPluginPlaceholdersInMessages(messages, context = {}) {
+    if (!Array.isArray(messages)) return messages;
+
+    for (const message of messages) {
+        if (!message || message.role !== 'system') continue;
+
+        if (typeof message.content === 'string') {
+            message.content = await injectStaticPluginPlaceholders(message.content, {
+                ...context,
+                messages
+            });
+        } else if (Array.isArray(message.content)) {
+            for (const part of message.content) {
+                if (part && part.type === 'text' && typeof part.text === 'string') {
+                    part.text = await injectStaticPluginPlaceholders(part.text, {
+                        ...context,
+                        messages
+                    });
+                }
+            }
+        }
+    }
+
+    return messages;
+}
+
 async function replaceOtherVariables(text, model, role, context) {
     const { pluginManager, cachedEmojiLists, DEBUG_MODE } = context;
     if (text == null) return '';
@@ -640,7 +926,7 @@ async function replaceOtherVariables(text, model, role, context) {
             if (group && group.models && group.content) {
                 const modelList = group.models.map(m => m.trim().toLowerCase());
                 const matchMode = group.matchMode || 'exact';
-                // 检查当前模型是否匹配（支持exact/includes两种模式）
+                // 检查当前模型是否匹配（支持正向和排除模式）
                 if (model && sarPromptManager.isModelMatch(modelList, model.toLowerCase(), matchMode)) {
                     let promptValue = group.content;
                     // 模型匹配，准备注入的文本
@@ -657,11 +943,10 @@ async function replaceOtherVariables(text, model, role, context) {
                 }
             }
 
-            // 对当前文本中所有匹配的占位符进行替换
+            // 对当前文本中所有匹配的占位符进行替换（使用函数替换防止 $` / $$ 展开）
             const placeholderRegExp = new RegExp(placeholder.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), 'g');
-            processedText = processedText.replace(placeholderRegExp, replacementText);
+            processedText = processedText.replace(placeholderRegExp, () => replacementText);
         }
-
         // === {{SarPromptAll}} 批量模型匹配注入 ===
         if (processedText.includes('{{SarPromptAll}}')) {
             const allPrompts = sarPromptManager.getAllPrompts();
@@ -688,7 +973,7 @@ async function replaceOtherVariables(text, model, role, context) {
             }
 
             const sarAllText = matchedContents.join('\n');
-            processedText = processedText.replace(/\{\{SarPromptAll\}\}/g, sarAllText);
+            processedText = processedText.replace(/\{\{SarPromptAll\}\}/g, () => sarAllText);
         }
     }
 
@@ -702,29 +987,50 @@ async function replaceOtherVariables(text, model, role, context) {
                         const fileContent = await tvsManager.getContent(value);
                         // 检查内容是否表示错误
                         if (fileContent.startsWith('[变量文件') || fileContent.startsWith('[处理变量文件')) {
-                            processedText = processedText.replaceAll(placeholder, fileContent);
+                            processedText = processedText.replaceAll(placeholder, () => fileContent);
                         } else {
                             const resolvedContent = await replaceOtherVariables(fileContent, model, role, context);
-                            processedText = processedText.replaceAll(placeholder, resolvedContent);
+                            processedText = processedText.replaceAll(placeholder, () => resolvedContent);
                         }
                     } else {
-                        processedText = processedText.replaceAll(placeholder, value || `[未配置 ${envKey}]`);
+                        const fallbackVal = value || `[未配置 ${envKey}]`;
+                        processedText = processedText.replaceAll(placeholder, () => fallbackVal);
                     }
                 }
             }
         }
 
-        if (processedText.includes('{{VCPDistributedServerList}}')) {
-            let distributedServerListText = '[VCPDistributedServerList information unavailable]';
-            try {
-                const formatter = context.webSocketServer?.formatDistributedServerListForPrompt;
-                if (typeof formatter === 'function') {
-                    distributedServerListText = formatter();
+        // 检查是否存在 config.env.example 已定义但当前环境未配置的 Var*/Tar* 占位符，给出一次性告警（#497）
+        const unresolvedMatches = processedText.match(/\{\{((?:Var|Tar)[A-Za-z0-9_]+)\}\}/g);
+        if (unresolvedMatches) {
+            const knownExampleKeys = getKnownExampleVarTarKeys();
+            for (const rawToken of unresolvedMatches) {
+                const keyName = rawToken.slice(2, -2);
+                if (knownExampleKeys.has(keyName) && !warnedMissingVarTarKeys.has(keyName)) {
+                    warnedMissingVarTarKeys.add(keyName);
+                    console.warn(`[messageProcessor] Warning: Placeholder {{${keyName}}} was not expanded because "${keyName}" is missing from config.env (defined in config.env.example).`);
                 }
-            } catch (error) {
-                console.error('[replaceOtherVariables] Error processing {{VCPDistributedServerList}}:', error);
             }
-            processedText = processedText.replaceAll('{{VCPDistributedServerList}}', distributedServerListText);
+        }
+
+        if (processedText.includes('{{VCPDistributedServerList}}')) {
+            if (context.expandedGlobalPlaceholders && context.expandedGlobalPlaceholders.has('VCPDistributedServerList')) {
+                processedText = processedText.replaceAll('{{VCPDistributedServerList}}', '');
+            } else {
+                let distributedServerListText = '[VCPDistributedServerList information unavailable]';
+                try {
+                    const formatter = context.webSocketServer?.formatDistributedServerListForPrompt;
+                    if (typeof formatter === 'function') {
+                        distributedServerListText = formatter();
+                    }
+                } catch (error) {
+                    console.error('[replaceOtherVariables] Error processing {{VCPDistributedServerList}}:', error);
+                }
+                processedText = replaceFirstPlaceholder(processedText, '{{VCPDistributedServerList}}', distributedServerListText);
+                if (context.expandedGlobalPlaceholders) {
+                    context.expandedGlobalPlaceholders.add('VCPDistributedServerList');
+                }
+            }
         }
 
         const now = new Date();
@@ -757,81 +1063,82 @@ async function replaceOtherVariables(text, model, role, context) {
         if (lunarDate.solarTerm) festivalInfo += ` ${lunarDate.solarTerm}`;
         processedText = processedText.replace(/\{\{Festival\}\}/g, festivalInfo);
 
-        const staticFoldMode = extractStaticFoldMode(processedText);
-        processedText = removeStaticFoldModePlaceholders(processedText);
-
-        const staticPlaceholderValues = pluginManager.getAllPlaceholderValues(); // Use the getter
-        if (staticPlaceholderValues && staticPlaceholderValues.size > 0) {
-            for (const [placeholder, entry] of staticPlaceholderValues.entries()) {
-                // 修复上下文折叠漏洞：如果当前文本压根没有这个占位符，直接跳过，避免触发不必要的向量化和计算
-                // 修复占位符前缀包含冲突：使用 {{}} 边界精确匹配，防止短名称吞噬长名称（如 VCPClawMailInbox ⊂ VCPClawMailInboxMail1）
-                const fullPlaceholder = `{{${placeholder}}}`;
-                if (!processedText.includes(fullPlaceholder)) {
-                    continue;
-                }
-
-                const escapedPlaceholder = placeholder.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-                const placeholderRegex = new RegExp('\\{\\{' + escapedPlaceholder + '\\}\\}', 'g');
-
-                let valueToInject = entry;
-                if (typeof entry === 'object' && entry !== null && entry.hasOwnProperty('value')) {
-                    valueToInject = entry.value;
-                }
-
-                // 支持 vcp_dynamic_fold 协议
-                if (typeof valueToInject === 'object' && valueToInject !== null && valueToInject.vcp_dynamic_fold) {
-                    if (staticFoldMode === 'lite') {
-                        valueToInject = resolveStaticFoldLite(valueToInject);
-                        if (DEBUG_MODE) console.log(`[StaticFold] ${placeholder} 使用 Lite 模式，跳过语义向量判定。`);
-                    } else if (staticFoldMode === 'full') {
-                        valueToInject = resolveStaticFoldFull(valueToInject);
-                        if (DEBUG_MODE) console.log(`[StaticFold] ${placeholder} 使用 Full 模式，跳过语义向量判定。`);
-                    } else {
-                        valueToInject = await resolveDynamicFoldProtocol(valueToInject, context, placeholder);
-                    }
-                }
-
-                processedText = processedText.replace(placeholderRegex, valueToInject || `[${placeholder} 信息不可用]`);
-            }
+        // 默认保持历史行为；主请求管线可通过 deferStaticPluginPlaceholders
+        // 将静态/混合/分布式插件占位符延迟到可排序的虚拟阶段。
+        if (!context.deferStaticPluginPlaceholders) {
+            processedText = await injectStaticPluginPlaceholders(processedText, context);
         }
 
         const individualPluginDescriptions = pluginManager.getIndividualPluginDescriptions();
         if (processedText.includes('{{VCPDynamicTools}}')) {
-            let dynamicToolsText = '[VCPDynamicTools information unavailable]';
-            try {
-                dynamicToolsText = await dynamicToolRegistry.buildInjection({
-                    messages: context.messages || context.originalMessages || [],
-                    pluginManager,
-                    debugMode: DEBUG_MODE
-                });
-            } catch (error) {
-                console.error('[replaceOtherVariables] Error processing {{VCPDynamicTools}}:', error);
+            if (context.expandedGlobalPlaceholders && context.expandedGlobalPlaceholders.has('VCPDynamicTools')) {
+                processedText = processedText.replaceAll('{{VCPDynamicTools}}', '');
+            } else {
+                let dynamicToolsText = '[VCPDynamicTools information unavailable]';
+                try {
+                    dynamicToolsText = await dynamicToolRegistry.buildInjection({
+                        messages: context.messages || context.originalMessages || [],
+                        pluginManager,
+                        debugMode: DEBUG_MODE
+                    });
+                } catch (error) {
+                    console.error('[replaceOtherVariables] Error processing {{VCPDynamicTools}}:', error);
+                }
+                processedText = replaceFirstPlaceholder(processedText, '{{VCPDynamicTools}}', dynamicToolsText);
+                if (context.expandedGlobalPlaceholders) {
+                    context.expandedGlobalPlaceholders.add('VCPDynamicTools');
+                }
             }
-            processedText = processedText.replaceAll('{{VCPDynamicTools}}', dynamicToolsText);
         }
         if (individualPluginDescriptions && individualPluginDescriptions.size > 0) {
             for (const [placeholderKey, description] of individualPluginDescriptions) {
-                processedText = processedText.replaceAll(`{{${placeholderKey}}}`, description || `[${placeholderKey} 信息不可用]`);
+                const fullPlaceholder = `{{${placeholderKey}}}`;
+                if (!processedText.includes(fullPlaceholder)) continue;
+
+                // 🔒 工具占位符去重：跨消息只展开一次
+                if (context.expandedVcpTools && context.expandedVcpTools.has(placeholderKey)) {
+                    if (DEBUG_MODE) {
+                        console.log(`[ToolGuard] 工具占位符 ${fullPlaceholder} 已在之前消息中展开，跳过重复展开`);
+                    }
+                    processedText = processedText.replaceAll(fullPlaceholder, '');
+                    continue;
+                }
+
+                const replacement = description || `[${placeholderKey} 信息不可用]`;
+                processedText = replaceFirstPlaceholder(processedText, fullPlaceholder, replacement);
+
+                if (context.expandedVcpTools) {
+                    context.expandedVcpTools.add(placeholderKey);
+                }
             }
         }
 
         if (processedText.includes('{{VCPAllTools}}')) {
-            const vcpDescriptionsList = [];
-            if (individualPluginDescriptions && individualPluginDescriptions.size > 0) {
-                for (const description of individualPluginDescriptions.values()) {
-                    vcpDescriptionsList.push(description);
+            if (context.expandedGlobalPlaceholders && context.expandedGlobalPlaceholders.has('VCPAllTools')) {
+                processedText = processedText.replaceAll('{{VCPAllTools}}', '');
+            } else {
+                const vcpDescriptionsList = [];
+                if (individualPluginDescriptions && individualPluginDescriptions.size > 0) {
+                    for (const description of individualPluginDescriptions.values()) {
+                        vcpDescriptionsList.push(description);
+                    }
+                }
+                const allVcpToolsString = vcpDescriptionsList.length > 0 ? vcpDescriptionsList.join('\n\n---\n\n') : '没有可用的VCP工具描述信息';
+                processedText = replaceFirstPlaceholder(processedText, '{{VCPAllTools}}', allVcpToolsString);
+                if (context.expandedGlobalPlaceholders) {
+                    context.expandedGlobalPlaceholders.add('VCPAllTools');
                 }
             }
-            const allVcpToolsString = vcpDescriptionsList.length > 0 ? vcpDescriptionsList.join('\n\n---\n\n') : '没有可用的VCP工具描述信息';
-            processedText = processedText.replaceAll('{{VCPAllTools}}', allVcpToolsString);
         }
 
         if (process.env.PORT) {
-            processedText = processedText.replaceAll('{{Port}}', process.env.PORT);
+            const portVal = String(process.env.PORT);
+            processedText = processedText.replaceAll('{{Port}}', () => portVal);
         }
         const effectiveImageKey = pluginManager.getResolvedPluginConfigValue('ImageServer', 'Image_Key');
         if (processedText && typeof processedText === 'string' && effectiveImageKey) {
-            processedText = processedText.replaceAll('{{Image_Key}}', effectiveImageKey);
+            const keyVal = String(effectiveImageKey);
+            processedText = processedText.replaceAll('{{Image_Key}}', () => keyVal);
         } else if (processedText && typeof processedText === 'string' && processedText.includes('{{Image_Key}}')) {
             if (DEBUG_MODE) console.warn('[replaceOtherVariables] {{Image_Key}} placeholder found in text, but ImageServer plugin or its Image_Key is not resolved. Placeholder will not be replaced.');
         }
@@ -854,8 +1161,9 @@ async function replaceOtherVariables(text, model, role, context) {
 
         promises.push(
             (async () => {
-                const resultFilePath = path.join(VCP_ASYNC_RESULTS_DIR, `${pluginName}-${requestId}.json`);
                 try {
+                    const resultFilePath = resultPath(VCP_ASYNC_RESULTS_DIR, pluginName, requestId);
+                    await assertSafePath(VCP_ASYNC_RESULTS_DIR, resultFilePath);
                     const fileContent = await fs.readFile(resultFilePath, 'utf-8');
                     const callbackData = JSON.parse(fileContent);
                     let replacementText = `[任务 ${pluginName} (ID: ${requestId}) 已完成]`;
@@ -866,13 +1174,15 @@ async function replaceOtherVariables(text, model, role, context) {
                     } else if (callbackData && callbackData.status === 'Failed') {
                         replacementText = `任务 ${pluginName} (ID: ${requestId}) 处理失败。原因: ${callbackData.reason || JSON.stringify(callbackData.data || callbackData.error || callbackData)}`;
                     }
-                    tempAsyncProcessedText = tempAsyncProcessedText.replace(placeholder, replacementText);
+                    tempAsyncProcessedText = tempAsyncProcessedText.replace(placeholder, () => replacementText);
                 } catch (error) {
                     if (error.code === 'ENOENT') {
-                        tempAsyncProcessedText = tempAsyncProcessedText.replace(placeholder, `[任务 ${pluginName} (ID: ${requestId}) 结果待更新...]`);
+                        const pendingMsg = `[任务 ${pluginName} (ID: ${requestId}) 结果待更新...]`;
+                        tempAsyncProcessedText = tempAsyncProcessedText.replace(placeholder, () => pendingMsg);
                     } else {
                         console.error(`[replaceOtherVariables] Error processing async placeholder ${placeholder}:`, error);
-                        tempAsyncProcessedText = tempAsyncProcessedText.replace(placeholder, `[获取任务 ${pluginName} (ID: ${requestId}) 结果时出错]`);
+                        const errMsg = `[获取任务 ${pluginName} (ID: ${requestId}) 结果时出错]`;
+                        tempAsyncProcessedText = tempAsyncProcessedText.replace(placeholder, () => errMsg);
                     }
                 }
             })()
@@ -896,13 +1206,20 @@ async function replacePriorityVariables(text, context, role) {
     }
 
     // --- 表情包处理 ---
+    // 缓存仍保留 `文件名.ext|文件名.ext` 原始格式，确保前端接口兼容；
+    // 仅在注入 AI 提示词时按扩展名分组并省略每个文件名的重复后缀。
     const emojiPlaceholderRegex = /\{\{([^{}]+?表情包)\}\}/g;
     let emojiMatch;
     while ((emojiMatch = emojiPlaceholderRegex.exec(processedText)) !== null) {
         const placeholder = emojiMatch[0];
         const emojiName = emojiMatch[1];
         const emojiList = cachedEmojiLists.get(emojiName);
-        processedText = processedText.replaceAll(placeholder, emojiList || `[${emojiName}列表不可用]`);
+        const promptEmojiList = formatEmojiListForPrompt(emojiList);
+        const emojiReplacement = promptEmojiList || `[${emojiName}列表不可用]`;
+        processedText = processedText.replaceAll(
+            placeholder,
+            () => emojiReplacement
+        );
     }
 
     // --- 日记本处理 (迁移到 RAGDiaryPlugin) ---
@@ -915,7 +1232,11 @@ module.exports = {
     // 导出主函数，并重命名旧函数以供内部调用
     replaceAgentVariables: resolveAllVariables,
     replaceOtherVariables,
+    injectStaticPluginPlaceholders,
+    injectStaticPluginPlaceholdersInMessages,
     replacePriorityVariables,
+    replaceFirstPlaceholder,
+    formatEmojiListForPrompt,
     applyDetectorRules,
     applyDetectorsToMessages,
     extractTextFromMessageContent,

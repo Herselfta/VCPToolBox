@@ -1,8 +1,8 @@
 // EmbeddingUtils.js
 const fs = require('fs').promises;
 const path = require('path');
-const { get_encoding } = require("@dqbd/tiktoken");
-const encoding = get_encoding("cl100k_base");
+const { getTokenCount, encoding: sharedEncoding } = require("./TextChunker.js");
+const encoding = sharedEncoding || require("@dqbd/tiktoken").get_encoding("cl100k_base");
 
 // 配置
 const embeddingMaxToken = parseInt(process.env.WhitelistEmbeddingModelMaxToken, 10) || 8000;
@@ -13,6 +13,7 @@ const REQUEST_DELAY_MS = parseInt(process.env.EMBEDDING_REQUEST_DELAY_MS, 10) ||
 const MAX_RPS = Math.max(1, parseInt(process.env.EMBEDDING_MAX_RPS, 10) || 1); // 🌟 每秒最大请求数 (RPS) 限制，默认对齐服务商 10 RPM 的谨慎值
 const EMBEDDING_MAX_RPM = Math.max(1, parseInt(process.env.EMBEDDING_MAX_RPM, 10) || 10); // 🌟 服务商全局 RPM 上限（现金账户，默认 10）
 const MIN_REQUEST_INTERVAL_MS = Math.max(200, Math.round(60000 / EMBEDDING_MAX_RPM)); // 请求最小间隔，直接对齐服务商 RPM
+const DEFAULT_INFLIGHT_TIMEOUT_MS = parseInt(process.env.EMBEDDING_INFLIGHT_TIMEOUT_MS, 10) || 30000;
 
 // 🛡️ 全局速率控制与 429/403 熔断保护状态
 let globalCooldownUntil = 0;
@@ -65,6 +66,59 @@ function _triggerGlobalCooldown(durationMs = 15000) {
     }
 }
 
+function _sleepAbortable(ms, signal, reasonMessage = 'Embedding wait aborted') {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            const abortErr = new Error(reasonMessage);
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+            return;
+        }
+        const onAbort = () => {
+            clearTimeout(timer);
+            const abortErr = new Error(reasonMessage);
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener?.('abort', onAbort);
+            resolve();
+        }, ms);
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+}
+
+function _awaitWithCallerDetach(promise, signal, reasonMessage = 'Embedding caller detached on abort') {
+    if (!signal) return promise;
+    return new Promise((resolve, reject) => {
+        if (signal.aborted) {
+            promise.catch(() => {});
+            const abortErr = new Error(reasonMessage);
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+            return;
+        }
+        const onAbort = () => {
+            promise.catch(() => {});
+            const abortErr = new Error(reasonMessage);
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            val => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(val);
+            },
+            err => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            }
+        );
+    });
+}
 const EMBEDDING_AUDIT_LOG_ENABLED = String(process.env.EMBEDDING_AUDIT_LOG_ENABLED || 'false').toLowerCase() === 'true';
 const EMBEDDING_AUDIT_LOG_DIR = path.join(__dirname, 'DebugLog');
 const EMBEDDING_AUDIT_LOG_FILE = path.join(EMBEDDING_AUDIT_LOG_DIR, 'embeddinglog');
@@ -143,8 +197,16 @@ async function _sendBatch(batchTexts, config = {}, batchNumber = 1) {
 
     // 🛡️ 记录候选模型链的最终失败原因；若全部候选均失败，在末尾抛出，避免静默返回 undefined
     let lastError = null;
+    const throwIfEmbeddingAborted = () => {
+        if (config?.signal?.aborted) {
+            const abortErr = new Error('Embedding request aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+    };
 
     for (let attempt = 1; attempt <= modelCandidates.length; attempt++) {
+        throwIfEmbeddingAborted();
         const model = modelCandidates[attempt - 1];
         let modelRetry = 0;
         const maxModelRetries = 2;
@@ -153,35 +215,45 @@ async function _sendBatch(batchTexts, config = {}, batchNumber = 1) {
             try {
                 // 🛡️ 每次网络请求前，强制通过全局速率窗口检查（控制 QPS/RPS 与 429 冷却）
                 await _waitForRateLimit();
+                throwIfEmbeddingAborted();
 
                 const requestUrl = `${apiUrl}/v1/embeddings`;
                 const requestBody = { model, input: batchTexts };
-                const requestHeaders = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 12000);
-
-                let response;
-                try {
-                    response = await fetch(requestUrl, {
-                        method: 'POST',
-                        headers: requestHeaders,
-                        body: JSON.stringify(requestBody),
-                        signal: controller.signal
-                    });
-                } finally {
-                    clearTimeout(timeoutId);
+                // 默认发送配置维度；不支持 dimensions 参数的模型可通过环境变量关闭。
+                const sendDimensions = String(process.env.EMBEDDING_SEND_DIMENSIONS || 'true').trim().toLowerCase() !== 'false';
+                const dim = parseInt(process.env.VECTORDB_DIMENSION, 10);
+                if (sendDimensions && !isNaN(dim)) {
+                    requestBody.dimensions = dim;
                 }
+
+                const requestHeaders = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
+                const fetchImpl = typeof config?.fetchImpl === 'function' ? config.fetchImpl : fetch;
+                const inflightTimeoutMs = Number.isFinite(config?.inflightTimeoutMs) && config.inflightTimeoutMs > 0
+                    ? config.inflightTimeoutMs
+                    : DEFAULT_INFLIGHT_TIMEOUT_MS;
+                const inflightSignal = (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
+                    ? AbortSignal.timeout(inflightTimeoutMs)
+                    : undefined;
+
+                // 已发上网卡的单批请求不绑调用方取消信号，允许后台自然收割结果写回缓存；仅由独立超时防止TCP死连接
+                const response = await fetchImpl(requestUrl, {
+                    method: 'POST',
+                    headers: requestHeaders,
+                    body: JSON.stringify(requestBody),
+                    ...(inflightSignal ? { signal: inflightSignal } : {})
+                });
 
                 const responseBodyText = await response.text();
 
                 if (!response.ok) {
                     if (response.status === 429 || response.status === 403) {
+                        throwIfEmbeddingAborted();
                         modelRetry++;
                         const waitTime = Math.min(10000 * modelRetry, 30000);
                         console.warn(`[Embedding] Batch ${batchNumber} model "${model}" rate limited (${response.status}). 触发熔断保护，挂起 ${waitTime / 1000}s 并重试 (${modelRetry}/${maxModelRetries})...`);
                         _triggerGlobalCooldown(waitTime);
-                        await new Promise(r => setTimeout(r, waitTime));
+                        await _sleepAbortable(waitTime, config?.signal, 'Embedding 429 backoff aborted');
                         if (modelRetry <= maxModelRetries) {
                             continue; // 重试同一个模型（下一次 continue 前会经过 _waitForRateLimit，遵守 RPM）
                         }
@@ -201,10 +273,12 @@ async function _sendBatch(batchTexts, config = {}, batchNumber = 1) {
                     throw new Error(`Failed to parse API response as JSON: ${parseError.message}`);
                 }
 
+                // 增强的响应结构验证和详细错误信息
                 if (!data) {
                     throw new Error(`API returned empty/null response`);
                 }
 
+                // 检查是否是错误响应
                 if (data.error) {
                     const errorMsg = data.error.message || JSON.stringify(data.error);
                     const errorCode = data.error.code || response.status;
@@ -246,15 +320,21 @@ async function _sendBatch(batchTexts, config = {}, batchNumber = 1) {
                 return sortedData.map(item => item.embedding);
 
             } catch (e) {
+                if (config?.signal?.aborted) {
+                    throwIfEmbeddingAborted();
+                }
+                if (e?.name === 'AbortError' && config?.signal) {
+                    throw e;
+                }
                 console.warn(`[Embedding] Batch ${batchNumber}, Model "${model}" failed (attempt ${attempt}/${modelCandidates.length}, retry ${modelRetry}/${maxModelRetries}): ${e.message}`);
                 if (modelRetry < maxModelRetries && /429|403|fetch failed|timeout|socket/i.test(e.message)) {
                     modelRetry++;
-                    await new Promise(r => setTimeout(r, baseDelay * modelRetry));
+                    await _sleepAbortable(baseDelay * modelRetry, config?.signal, 'Embedding retry wait aborted');
                     continue;
                 }
                 lastError = e;
                 if (attempt === modelCandidates.length) break; // 所有候选均失败
-                await new Promise(r => setTimeout(r, baseDelay * attempt));
+                await _sleepAbortable(baseDelay * attempt, config?.signal, 'Embedding retry wait aborted');
                 break; // 尝试下一个候选模型
             }
         }
@@ -285,7 +365,9 @@ async function getEmbeddingsBatch(texts, config) {
             continue; // Skip empty/invalid text，位置记为 oversize/null
         }
 
-        const textTokens = encoding.encode(text).length;
+        const textTokens = typeof getTokenCount === 'function'
+            ? getTokenCount(text)
+            : encoding.encode(text).length;
         if (textTokens > safeMaxTokens) {
             console.warn(`[Embedding] ⚠️ Text at index ${i} exceeds token limit (${textTokens} > ${safeMaxTokens}), skipping.`);
             oversizeIndices.add(i);
@@ -322,18 +404,48 @@ async function getEmbeddingsBatch(texts, config) {
     // 定义 Worker：只要队列里还有任务，就不断抢任务做
     const worker = async (workerId) => {
         while (true) {
+            if (config?.signal?.aborted) {
+                const abortErr = new Error('Embedding batch worker aborted');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+            }
             // 🔒 获取任务索引 (原子操作模拟)
             const batchIndex = cursor++;
             if (batchIndex >= batches.length) break; // 没任务了，下班
 
             const batch = batches[batchIndex];
             try {
-                // 执行请求 (Batch ID 从 1 开始显示)
+                // 在途批次静默收割并即时回调增量写库，调用侧若已中止则0ms先行脱钩
+                const sendPromise = _sendBatch(batch.texts, config, batchIndex + 1).then(vectors => {
+                    if (Array.isArray(vectors) && typeof config?.onBatchComplete === 'function') {
+                        try {
+                            config.onBatchComplete({
+                                texts: batch.texts,
+                                vectors,
+                                originalIndices: batch.originalIndices,
+                                batchIndex
+                            });
+                        } catch (hookErr) {
+                            console.warn(`[Embedding] onBatchComplete hook error: ${hookErr.message}`);
+                        }
+                    }
+                    return vectors;
+                });
+                const vectors = await _awaitWithCallerDetach(
+                    sendPromise,
+                    config?.signal,
+                    'Embedding batch caller detached on abort'
+                );
                 batchResults[batchIndex] = {
-                    vectors: await _sendBatch(batch.texts, config, batchIndex + 1),
+                    vectors,
                     originalIndices: batch.originalIndices
                 };
             } catch (e) {
+                if (config?.signal?.aborted || (e?.name === 'AbortError' && config?.signal)) {
+                    const abortErr = new Error('Embedding batch aborted');
+                    abortErr.name = 'AbortError';
+                    throw abortErr;
+                }
                 // 🛡️ 不再让单个 batch 失败导致整个 Promise.all 崩溃
                 // 而是记录失败，对应位置将填 null
                 console.error(`[Embedding] ❌ Batch ${batchIndex + 1} failed permanently: ${e.message}`);
@@ -351,9 +463,12 @@ async function getEmbeddingsBatch(texts, config) {
         }
     };
 
-    // 启动 N 个 Worker
+    // 启动 N 个 Worker（按批次总数与可配并发度收敛）
+    const concurrency = Number.isInteger(config?.concurrency) && config.concurrency > 0
+        ? Math.min(config.concurrency, batches.length)
+        : Math.min(DEFAULT_CONCURRENCY, batches.length);
     const workers = [];
-    for (let i = 0; i < DEFAULT_CONCURRENCY; i++) {
+    for (let i = 0; i < concurrency; i++) {
         workers.push(worker(i));
     }
 

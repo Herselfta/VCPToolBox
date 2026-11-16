@@ -4,6 +4,9 @@ const providerRegistry = require('./providerRegistry.js');
 const vcpInfoHandler = require('../vcpInfoHandler.js');
 const contextManager = require('./contextManager.js');
 const roleDivider = require('./roleDivider.js');
+const { projectToolBatchForUpstream } = require('./toolResultBatch.js');
+const { isolateNativeToolsForUpstream, isolateNativeToolRequestOptions } = require('./nativeToolIsolation.js');
+const { createHandoffGate } = require('./vcpLoop/handoffGate.js');
 const fs = require('fs').promises;
 const path = require('path');
 const http = require('http');
@@ -51,6 +54,7 @@ const ToolCallParser = require('./vcpLoop/toolCallParser');
 const ToolExecutor = require('./vcpLoop/toolExecutor');
 const StreamHandler = require('./handlers/streamHandler');
 const NonStreamHandler = require('./handlers/nonStreamHandler');
+const { createInteractionCompletion } = require('./handlers/interactionCompletion');
 
 const VCP_TOOL_USE_FORBIDDEN_PLACEHOLDER = '[[VCPToolUse=Forbidden]]';
 
@@ -136,7 +140,7 @@ class ResponseReplayCache {
   }
 }
 
-function installResponseCacheRecorder(res, { cache, cacheKey, id, clientIp, streamMode, debugMode }) {
+function installResponseCacheRecorder(res, { cache, cacheKey, id, clientIp, streamMode, debugMode, shouldSkipCache = null }) {
   if (!cache?.enabled || !cacheKey || res.__vcpReplayCacheRecorderInstalled) {
     return () => {};
   }
@@ -170,6 +174,13 @@ function installResponseCacheRecorder(res, { cache, cacheKey, id, clientIp, stre
   const finalize = () => {
     if (finalized) return;
     finalized = true;
+
+    if (typeof shouldSkipCache === 'function' && shouldSkipCache()) {
+      if (debugMode) {
+        console.log(`[ResponseReplayCache] Skip caching aborted request key=${cacheKey}`);
+      }
+      return;
+    }
 
     const statusCode = res.statusCode || 200;
     if (statusCode >= 200 && statusCode < 500 && capturedChunks.length > 0) {
@@ -457,7 +468,9 @@ async function fetchWithRetry(
     };
 
     try {
-      const attemptOptions = applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode);
+      const attemptOptions = isolateNativeToolRequestOptions(
+        applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode)
+      );
       const response = await fetch(url, {
         ...attemptOptions,
         agent: getFetchAgent, // 注入防御性长连接池
@@ -465,7 +478,7 @@ async function fetchWithRetry(
       });
       cleanup();
 
-      let shouldRetryStatus = response.status === 500 || response.status === 503 || response.status === 429;
+      let shouldRetryStatus = response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429;
       let retryMessage = response.statusText;
 
       // Gemini / NewAPI 偶发特殊空回：上游可能以 401 返回包含 token 的错误文本
@@ -486,10 +499,16 @@ async function fetchWithRetry(
       }
 
       if (shouldRetryStatus) {
+        if (i === maxAttempts - 1) {
+          if (debugMode) {
+            console.warn(`[Fetch Retry] Received status ${response.status}. All retries exhausted (${i + 1}/${maxAttempts}). Returning last response.`);
+          }
+          return response;
+        }
         const currentDelay = delay * (i + 1);
         if (debugMode) {
           console.warn(
-            `[Fetch Retry] Received status ${response.status}. Retrying in ${currentDelay}ms... (${i + 1}/${retries})`,
+            `[Fetch Retry] Received status ${response.status}. Retrying in ${currentDelay}ms... (${i + 1}/${maxAttempts})`,
           );
         }
         if (onRetry) {
@@ -804,6 +823,8 @@ class ChatCompletionHandler {
     } catch (whisperError) {
       console.error('[AgentHeartbeat] appendWhisperTranscript hook failed (non-fatal):', whisperError.message);
     }
+    // 请求独享，PluginManager 浅拷贝配置时仍保留此对象引用。
+    requestPreprocessorConfig.tavernInteraction = {};
     const isOriginalRequestStreaming = originalBody.stream === true;
     const responseCacheKey = this.responseReplayCache.buildKey(clientIp, id);
 
@@ -812,10 +833,22 @@ class ChatCompletionHandler {
     }
 
     const abortController = new AbortController();
+    const handoffGate = createHandoffGate(abortController.signal);
+    requestPreprocessorConfig.signal = abortController.signal;
+
+    const throwIfRequestAborted = () => {
+      if (abortController.signal.aborted || activeRequests.get(id)?.aborted) {
+        const abortErr = new Error('Request aborted during preprocessing');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+    };
 
     let clientDisconnectedAbortReason = null;
     let cleanupClientDisconnectListeners = () => {};
     let finalizeResponseCacheRecorder = () => {};
+    let interactionCompletion = null;
+    let interactionOutcomeAccepted = false;
 
     if (responseCacheKey) {
       finalizeResponseCacheRecorder = installResponseCacheRecorder(res, {
@@ -824,18 +857,27 @@ class ChatCompletionHandler {
         id,
         clientIp,
         streamMode: isOriginalRequestStreaming,
-        debugMode: DEBUG_MODE
+        debugMode: DEBUG_MODE,
+        shouldSkipCache: () => Boolean(
+          abortController.signal.aborted
+          || clientDisconnectedAbortReason
+          || activeRequests.get(id)?.aborted
+        )
       });
     }
 
     if (id) {
+      if (isOriginalRequestStreaming && !res.headersSent) {
+        res.setHeader('x-vcp-tool-loop-handoff', '1');
+      }
       activeRequests.set(id, {
         req,
         res,
         abortController,
         timestamp: Date.now(),
         aborted: false, // 修复 Bug #4: 添加中止标志
-        abortReason: null
+        abortReason: null,
+        handoffGate
       });
 
       // 通用前端兼容：如果客户端没有显式调用 /v1/interrupt，
@@ -895,7 +937,7 @@ class ChatCompletionHandler {
       // 3. 执行上下文修剪
       if (originalBody.messages && Array.isArray(originalBody.messages)) {
         const originalCount = originalBody.messages.length;
-        originalBody.messages = contextManager.pruneMessages(
+        originalBody.messages = await contextManager.pruneMessagesSmart(
           originalBody.messages,
           contextTokenLimit,
           DEBUG_MODE
@@ -1049,6 +1091,7 @@ class ChatCompletionHandler {
 
       // --- 统一处理所有变量替换 ---
       // 创建一个包含所有所需依赖的统一上下文
+      throwIfRequestAborted();
       const processingContext = {
         pluginManager,
         webSocketServer,
@@ -1056,18 +1099,28 @@ class ChatCompletionHandler {
         detectors: this.config.detectors,
         superDetectors: this.config.superDetectors,
         DEBUG_MODE,
+        signal: abortController.signal,
         messages: tavernProcessedMessages, // 将近期消息列表传递下去，用于支持上下文动态折叠 (Contextual Folding)
+        // 静态/混合/分布式插件上报内容由 preprocessor_order.json 中的
+        // $StaticPlaceholderInjection 虚拟阶段注入，避免动态网页文本在
+        // CapturePreprocessor 之前生成可执行截图占位符。
+        deferStaticPluginPlaceholders: true,
         // 🔒 灵魂级占位符去重：跨消息共享展开状态
         // Agent 类：整个上下文只允许展开一个 agent（第一个遇到的），后续所有 agent 占位符均不展开
         // Toolbox 类：每种 toolbox 各允许展开一次，同名重复出现时不再展开
+        // VCP 工具 / 静态插件 / 全局清单类：每种在整个请求生命周期内只展开一次
         expandedAgentName: null,    // string | null - 已展开的唯一 Agent 别名
-        expandedToolboxes: new Set() // Set<string> - 已展开的 Toolbox 别名集合
+        expandedToolboxes: new Set(), // Set<string> - 已展开的 Toolbox 别名集合
+        expandedVcpTools: new Set(), // Set<string> - 已展开的 VCP 工具别名集合
+        expandedStaticPlaceholders: new Set(), // Set<string> - 已展开的静态插件占位符集合
+        expandedGlobalPlaceholders: new Set() // Set<string> - 已展开的全局清单占位符集合
       };
 
       // 🔒 顺序处理消息（非并发），确保 agent/toolbox 的"首次展开"语义正确
       // 如果使用 Promise.all 并发，多条消息可能同时展开同一个 agent，违反"只展开一个"的约束
       let processedMessages = [];
       for (const msg of tavernProcessedMessages) {
+        throwIfRequestAborted();
         const newMessage = JSON.parse(JSON.stringify(msg));
         if (newMessage.content && typeof newMessage.content === 'string') {
           newMessage.content = await messageProcessor.replaceAgentVariables(
@@ -1098,41 +1151,62 @@ class ChatCompletionHandler {
       }
       if (DEBUG_MODE) await writeDebugLog('LogAfterVariableProcessing', processedMessages);
 
-      // --- 媒体处理器 ---
-      if (shouldProcessMedia) {
-        if (shouldProcessMediaPlus) {
-          for (const msg of processedMessages) {
-            if (msg.role === 'user' && Array.isArray(msg.content)) {
-              const mediaParts = msg.content.filter(part => part.type === 'image_url' && part.image_url && typeof part.image_url.url === 'string' && /^data:(image|audio|video)\/[^;]+;base64,/.test(part.image_url.url));
-              if (mediaParts.length > 0) {
-                msg.__vcp_media_backup__ = JSON.parse(JSON.stringify(mediaParts));
-              }
+      if (shouldProcessMedia && shouldProcessMediaPlus) {
+        for (const msg of processedMessages) {
+          if (msg.role === 'user' && Array.isArray(msg.content)) {
+            const mediaParts = msg.content.filter(part => part.type === 'image_url' && part.image_url && typeof part.image_url.url === 'string' && /^data:(image|audio|video)\/[^;]+;base64,/.test(part.image_url.url));
+            if (mediaParts.length > 0) {
+              msg.__vcp_media_backup__ = JSON.parse(JSON.stringify(mediaParts));
             }
-          }
-        }
-
-        const processorName = pluginManager.messagePreprocessors.has('MultiModalProcessor')
-          ? 'MultiModalProcessor'
-          : 'ImageProcessor';
-        if (pluginManager.messagePreprocessors.has(processorName)) {
-          if (DEBUG_MODE) console.log(`[Server] Calling message preprocessor: ${processorName}`);
-          try {
-            processedMessages = await pluginManager.executeMessagePreprocessor(processorName, processedMessages, requestPreprocessorConfig);
-          } catch (pluginError) {
-            console.error(`[Server] Error in preprocessor ${processorName}:`, pluginError);
           }
         }
       }
 
-      // --- 其他通用消息预处理器 ---
-      for (const name of pluginManager.messagePreprocessors.keys()) {
-        // 跳过已经特殊处理的插件
-        if (name === 'ImageProcessor' || name === 'MultiModalProcessor' || name === 'VCPTavern') continue;
+      // --- 可排序消息处理管线 ---
+      // VCPTavern 已在变量展开前执行；其余真实预处理器与静态占位符注入
+      // 严格遵循 preprocessor_order.json，确保动态插件文本不能污染前置捕获指令。
+      const STATIC_PLACEHOLDER_INJECTION_STAGE = '$StaticPlaceholderInjection';
+      const selectedMediaProcessor = pluginManager.messagePreprocessors.has('MultiModalProcessor')
+        ? 'MultiModalProcessor'
+        : 'ImageProcessor';
+      const orderedPipeline = Array.isArray(pluginManager.preprocessorOrder)
+        ? pluginManager.preprocessorOrder
+        : Array.from(pluginManager.messagePreprocessors.keys());
+
+      for (const name of orderedPipeline) {
+        throwIfRequestAborted();
+        if (name === 'VCPTavern') continue;
+
+        if (name === STATIC_PLACEHOLDER_INJECTION_STAGE) {
+          if (DEBUG_MODE) console.log('[Server] Injecting static/hybrid/distributed plugin placeholders.');
+          processedMessages = await messageProcessor.injectStaticPluginPlaceholdersInMessages(
+            processedMessages,
+            {
+              ...processingContext,
+              messages: processedMessages
+            }
+          );
+          continue;
+        }
+
+        if (name === 'ImageProcessor' || name === 'MultiModalProcessor') {
+          if (!shouldProcessMedia || name !== selectedMediaProcessor) continue;
+        }
+
+        if (!pluginManager.messagePreprocessors.has(name)) continue;
 
         if (DEBUG_MODE) console.log(`[Server] Calling message preprocessor: ${name}`);
         try {
-          processedMessages = await pluginManager.executeMessagePreprocessor(name, processedMessages, requestPreprocessorConfig);
+          processedMessages = await pluginManager.executeMessagePreprocessor(
+            name,
+            processedMessages,
+            requestPreprocessorConfig
+          );
         } catch (pluginError) {
+          if (pluginError?.name === 'AbortError' || abortController.signal.aborted) {
+            throwIfRequestAborted();
+            throw pluginError;
+          }
           console.error(`[Server] Error in preprocessor ${name}:`, pluginError);
         }
       }
@@ -1198,6 +1272,16 @@ class ChatCompletionHandler {
         if (DEBUG_MODE) await writeDebugLog('LogAfterFinalRoleDivider', processedMessages);
       }
 
+      // 前端的展示姓名不是上游参与者标识（中文姓名还可能触发上游 name 格式校验）。
+      // 必须在所有预处理器/原消息恢复完成后清理，避免 OneRing 恢复视图时重新带回；
+      // 此时来源识别与时间戳绑定已完成，正文中的 OneRing 来源通知保持不变。
+      // 不清理 function/tool 消息：旧式 function 协议依赖 name 匹配调用结果。
+      for (const message of processedMessages) {
+        if (message && ['system', 'developer', 'user', 'assistant'].includes(message.role)) {
+          delete message.name;
+        }
+      }
+
       // 经过改造后，processedMessages 已经是最终版本，无需再调用 replaceOtherVariables
       originalBody.messages = processedMessages;
 
@@ -1214,10 +1298,19 @@ class ChatCompletionHandler {
         console.warn('[OneRing] Failed to freeze response meta before upstream fetch:', oneRingMetaError.message);
       }
 
-      const willStreamResponse = isOriginalRequestStreaming;
-      const finalUpstreamBody = { ...originalBody, stream: willStreamResponse };
+      interactionCompletion = createInteractionCompletion({
+        res,
+        signal: abortController.signal,
+        oneRingModule: pluginManager?.messagePreprocessors?.get?.('OneRing'),
+        oneRingMeta: oneRingResponseMeta,
+        messages: processedMessages,
+        tavernInteraction: requestPreprocessorConfig.tavernInteraction
+      });
 
-      finalContextStore.setLastFinalContext(finalUpstreamBody, {
+      const willStreamResponse = isOriginalRequestStreaming;
+      const finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
+
+      finalContextStore.setLastFinalContext(isolateNativeToolsForUpstream(finalUpstreamBody), {
         requestId: req.body.requestId || null,
         messageId: req.body.messageId || null,
         clientIp,
@@ -1225,7 +1318,8 @@ class ChatCompletionHandler {
         capturedStage: 'before_upstream_fetch'
       });
 
-      await writeDebugLog('LogOutputAfterProcessing', finalUpstreamBody);
+      throwIfRequestAborted();
+      await writeDebugLog('LogOutputAfterProcessing', isolateNativeToolsForUpstream(finalUpstreamBody));
 
       const customApiUrl = req.headers['x-vcp-api-url'] || req.headers['x-upstream-api-url'];
       const customApiKey = req.headers['x-vcp-api-key'] || req.headers['x-upstream-api-key'];
@@ -1352,7 +1446,7 @@ class ChatCompletionHandler {
         res.status(upstreamStatus);
         firstAiAPIResponse.headers.forEach((value, name) => {
           if (
-            !['content-encoding', 'transfer-encoding', 'connection', 'content-length', 'keep-alive'].includes(
+            !['content-encoding', 'transfer-encoding', 'connection', 'content-length', 'keep-alive', 'x-vcp-tool-loop-handoff'].includes(
               name.toLowerCase(),
             )
           ) {
@@ -1366,10 +1460,15 @@ class ChatCompletionHandler {
         }
       }
 
+      if (isUpstreamStreaming && id && !res.headersSent) {
+        res.setHeader('x-vcp-tool-loop-handoff', '1');
+        res.flushHeaders?.();
+      }
       const context = {
         ...this.config,
         apiUrl: activeApiUrl,
         apiKey: activeApiKey,
+        handoffGate,
         toolExecutor: this.toolExecutor,
         ToolCallParser,
         abortController,
@@ -1390,11 +1489,11 @@ class ChatCompletionHandler {
         requestPreprocessorConfig
       };
 
-      if (isUpstreamStreaming) {
-        await new StreamHandler(context).handle(req, res, firstAiAPIResponse);
-      } else {
-        await new NonStreamHandler(context).handle(req, res, firstAiAPIResponse);
-      }
+      const outcome = isUpstreamStreaming
+        ? await new StreamHandler(context).handle(req, res, firstAiAPIResponse)
+        : await new NonStreamHandler(context).handle(req, res, firstAiAPIResponse);
+      interactionOutcomeAccepted = true;
+      interactionCompletion.accept(outcome);
     } catch (error) {
       if (error.name === 'AbortError') {
         // 显式 /v1/interrupt 或客户端断联都会走到这里。
@@ -1460,15 +1559,28 @@ class ChatCompletionHandler {
               response: { error: true, message: error.message }
             } ]);
         }
-      } else if (!res.writableEnded) {
+      } else if (!res.writableEnded && !res.destroyed) {
         // Headers already sent (error during streaming loop)
         console.error(
-          '[STREAM ERROR] Headers already sent. Cannot send JSON error. Ending stream if not already ended.',
+          '[STREAM ERROR] Headers already sent. Streaming error chunk to client before ending stream:',
+          error.message,
         );
+        const errorContent = `\n\n> [!WARNING]\n> **流式响应中断 (上游连接异常)**: ${error.message}\n`;
+        try {
+          res.write(`data: ${JSON.stringify({
+            id: `chatcmpl-VCP-stream-error-${Date.now()}`,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: originalBody?.model || 'unknown',
+            choices: [{ index: 0, delta: { content: errorContent }, finish_reason: 'stop' }],
+          })}\n\n`);
+        } catch (writeErr) {
+          console.error('[Stream Error Chunk Failed]:', writeErr.message);
+        }
         // Send [DONE] marker before ending the stream for graceful termination
         try {
           res.write('data: [DONE]\n\n', () => {
-            res.end();
+            try { res.end(); } catch (e) { }
           });
         } catch (writeError) {
           console.error('[Error Handler Stream Cleanup] Failed to write [DONE]:', writeError.message);
@@ -1482,7 +1594,9 @@ class ChatCompletionHandler {
         }
       }
     } finally {
+      if (!interactionOutcomeAccepted) interactionCompletion?.fail();
       cleanupClientDisconnectListeners();
+      handoffGate.dispose();
 
       if (!res.writableEnded && !res.destroyed) {
         // 仍未结束的异常路径不应写入缓存；正常 finish 会自动 finalize。
@@ -1509,7 +1623,7 @@ class ChatCompletionHandler {
           // 无论如何都要删除 Map 条目以释放内存
           // 但使用 setImmediate 延迟删除，确保 interrupt 路由完成操作
           setImmediate(() => {
-            activeRequests.delete(id);
+            if (activeRequests.get(id)?.abortController === abortController) activeRequests.delete(id);
             if (DEBUG_MODE) console.log(`[ChatHandler Cleanup] Removed request ${id} from activeRequests.`);
           });
         }

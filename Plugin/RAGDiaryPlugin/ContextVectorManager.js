@@ -10,10 +10,14 @@
 const crypto = require('crypto');
 
 class ContextVectorManager {
-    constructor(plugin) {
+    constructor(plugin, maxVectorMapSize = 1000) {
         this.plugin = plugin;
-        // 核心映射：normalizedHash -> { vector, role, originalText, timestamp }
+        // 核心映射：normalizedHash -> { vector, role, normalizedText, timestamp }，有界 LRU。
         this.vectorMap = new Map();
+        this.maxVectorMapSize = maxVectorMapSize;
+        // 原始消息 -> { normalized, hash }，有界 LRU。
+        this.normalizationCache = new Map();
+        this.maxNormalizationCacheSize = 512;
         // 顺序索引：用于按顺序获取向量
         this.historyAssistantVectors = [];
         this.historyUserVectors = [];
@@ -46,38 +50,77 @@ class ContextVectorManager {
         return crypto.createHash('sha256').update(text).digest('hex');
     }
 
-    /**
-     * 简单的字符串相似度算法 (Dice's Coefficient)
-     * 用于处理微小编辑时的模糊匹配
-     */
+    /** 复用历史消息归一化结果与哈希（>64KB 自动切换为定长 SHA-256 缓存键，支持任意长度历史消息跨轮 O(1) 命中）。 */
+    _getNormalizedAndHash(content) {
+        if (!content) return { normalized: '', hash: this._generateHash('') };
+        const cacheKey = content.length <= 65536
+            ? content
+            : `__raw_sha256:${content.length}:${this._generateHash(content)}`;
+        const cached = this.normalizationCache.get(cacheKey);
+        if (cached !== undefined) {
+            this.normalizationCache.delete(cacheKey);
+            this.normalizationCache.set(cacheKey, cached);
+            return cached;
+        }
+
+        const normalized = this._normalize(content);
+        const hash = this._generateHash(normalized);
+        const record = { normalized, hash };
+        if (normalized.length <= 5000000) {
+            if (this.normalizationCache.size >= this.maxNormalizationCacheSize) {
+                const oldestKey = this.normalizationCache.keys().next().value;
+                if (oldestKey !== undefined) this.normalizationCache.delete(oldestKey);
+            }
+            this.normalizationCache.set(cacheKey, record);
+        }
+        return record;
+    }
+
+    _getBigrams(str) {
+        const bigrams = new Set();
+        for (let i = 0; i < str.length - 1; i++) {
+            bigrams.add(str.substring(i, i + 2));
+        }
+        return bigrams;
+    }
+
+    /** 字符 Bigram Set Dice 相似度。 */
     _calculateSimilarity(str1, str2) {
         if (str1 === str2) return 1.0;
         if (str1.length < 2 || str2.length < 2) return 0;
+        const b1 = this._getBigrams(str1);
+        const b2 = this._getBigrams(str2);
+        return this._calculateSimilarityFromBigrams(b1, b2);
+    }
 
-        const getBigrams = (str) => {
-            const bigrams = new Set();
-            for (let i = 0; i < str.length - 1; i++) {
-                bigrams.add(str.substring(i, i + 2));
-            }
-            return bigrams;
-        };
-
-        const b1 = getBigrams(str1);
-        const b2 = getBigrams(str2);
+    _calculateSimilarityFromBigrams(b1, b2) {
+        if (b1.size === 0 || b2.size === 0) return 0;
+        const [smaller, larger] = b1.size <= b2.size ? [b1, b2] : [b2, b1];
         let intersect = 0;
-        for (const b of b1) {
-            if (b2.has(b)) intersect++;
+        for (const b of smaller) {
+            if (larger.has(b)) intersect++;
         }
-
         return (2.0 * intersect) / (b1.size + b2.size);
     }
 
-    /**
-     * 尝试在现有缓存中寻找模糊匹配的向量
-     */
+    /** 复用 normalizedText 与惰性驻留的 Bigram Set，并以严格成立的集合基数上界剪枝。 */
     _findFuzzyMatch(normalizedText) {
+        if (!normalizedText || normalizedText.length < 2) return null;
+        let queryBigrams = null;
+
         for (const entry of this.vectorMap.values()) {
-            const similarity = this._calculateSimilarity(normalizedText, this._normalize(entry.originalText));
+            const targetNormalized = entry.normalizedText;
+
+            if (!targetNormalized || targetNormalized.length < 2) continue;
+            if (normalizedText === targetNormalized) return entry.vector;
+
+            if (!queryBigrams) queryBigrams = this._getBigrams(normalizedText);
+            if (!entry.bigrams) entry.bigrams = this._getBigrams(targetNormalized);
+            if ((2.0 * Math.min(queryBigrams.size, entry.bigrams.size)) / (queryBigrams.size + entry.bigrams.size) < this.fuzzyThreshold) {
+                continue;
+            }
+
+            const similarity = this._calculateSimilarityFromBigrams(queryBigrams, entry.bigrams);
             if (similarity >= this.fuzzyThreshold) {
                 return entry.vector;
             }
@@ -92,7 +135,12 @@ class ContextVectorManager {
      */
     async updateContext(messages, options = {}) {
         if (!Array.isArray(messages)) return;
-        const { allowApi = false } = options;
+        const { allowApi = false, signal = null } = options;
+        if (signal?.aborted) {
+            const abortErr = new Error('ContextVectorManager update aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
 
         const newAssistantVectors = [];
         const newUserVectors = [];
@@ -142,8 +190,7 @@ class ContextVectorManager {
                 stats.totalHistoricalUserMessages++;
             }
 
-            const normalized = this._normalize(content);
-            const hash = this._generateHash(normalized);
+            const { normalized, hash } = this._getNormalizedAndHash(content);
 
             let vector = null;
             let vectorSource = 'none';
@@ -170,7 +217,12 @@ class ContextVectorManager {
 
                 // 4. 如果缓存也没有，且允许 API，则请求新向量（触发 API）
                 if (!vector && allowApi) {
-                    vector = await this.plugin.getSingleEmbeddingCached(content);
+                    if (signal?.aborted) {
+                        const abortErr = new Error('ContextVectorManager update aborted');
+                        abortErr.name = 'AbortError';
+                        throw abortErr;
+                    }
+                    vector = await this.plugin.getSingleEmbeddingCached(content, { signal });
                     if (vector) {
                         vectorSource = 'api';
                     }
@@ -178,10 +230,15 @@ class ContextVectorManager {
 
                 // 存入映射
                 if (vector) {
+                    // 按写入先后淘汰：不刷新顺序，上限以内模糊匹配的扫描顺序与原来相同
+                    if (!this.vectorMap.has(hash) && this.vectorMap.size >= this.maxVectorMapSize) {
+                        const oldestKey = this.vectorMap.keys().next().value;
+                        if (oldestKey !== undefined) this.vectorMap.delete(oldestKey);
+                    }
                     this.vectorMap.set(hash, {
                         vector,
                         role: msg.role,
-                        originalText: content,
+                        normalizedText: normalized,
                         timestamp: Date.now()
                     });
                 }
@@ -206,6 +263,11 @@ class ContextVectorManager {
         });
 
         await Promise.all(tasks);
+        if (signal?.aborted) {
+            const abortErr = new Error('ContextVectorManager update aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
 
         // 保持原始顺序
         this.historyAssistantVectors = newAssistantVectors.sort((a, b) => a.index - b.index).map(v => v.vector);
@@ -384,24 +446,15 @@ class ContextVectorManager {
      * @returns {Array<{vector: Float32Array, text: string, role: string, range: [number, number]}>}
      */
     segmentContext(messages, similarityThreshold = 0.70) {
-        // 1. 获取所有有效向量并按顺序排列
-        // 我们需要合并 assistant 和 user 的向量，按 index 排序
-        const allEntries = [];
-        this.vectorMap.forEach((entry, hash) => {
-            // 注意：vectorMap 中存储的是无序的 hash 映射，我们需要找到对应的 index
-            // 但 updateContext 中构建的 historyAssistantVectors 丢失了原始 index
-            // 因此我们需要重新扫描一次 messages 来对齐向量
-            // 优化：直接在 updateContext 时存储带 index 的列表会更好，但为了少改动，这里重新扫描
-        });
-
-        // 由于 vectorMap hash 丢失了 index，我们利用 updateContext 中的逻辑重新构建有序列表
-        // 或者直接修改 updateContext 让 vectorMap 存 index? 不行，hash是去重的。
-        // 最好的办法是重新遍历 messages，查 vectorMap
+        // 1. 重新遍历消息，按原始顺序对齐向量并排除最后一轮
+        const lastUserIndex = messages.findLastIndex(m => m.role === 'user');
+        const lastAiIndex = messages.findLastIndex(m => m.role === 'assistant');
 
         const sequence = [];
         messages.forEach((msg, index) => {
             // 跳过系统消息和无关消息
             if (msg.role === 'system') return;
+            if (index === lastUserIndex || index === lastAiIndex) return;
 
             const content = typeof msg.content === 'string'
                 ? msg.content
@@ -409,19 +462,10 @@ class ContextVectorManager {
 
             if (!content || content.length < 2) return;
 
-            const normalized = this._normalize(content);
-            const hash = this._generateHash(normalized);
+            const { hash } = this._getNormalizedAndHash(content);
 
             // 尝试精确匹配
-            let entry = this.vectorMap.get(hash);
-
-            // 尝试模糊匹配 (如果精确匹配失败)
-            if (!entry) {
-                // 这里为了性能，只做精确查找。模糊查找开销较大且 updateContext 已经做过了并存入 vectorMap
-                // 理论上如果 updateContext 刚跑过，vectorMap 里应该有（或是 fuzzy 后的 match）
-                // 我们再次计算 fuzzy 可能会很慢。
-                // 妥协：如果没有 vector，跳过
-            }
+            const entry = this.vectorMap.get(hash);
 
             if (entry && entry.vector) {
                 sequence.push({
