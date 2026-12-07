@@ -5,8 +5,7 @@ const { getTokenCount, encoding: sharedEncoding } = require("./TextChunker.js");
 const encoding = sharedEncoding || require("@dqbd/tiktoken").get_encoding("cl100k_base");
 
 // 配置
-const embeddingMaxToken = parseInt(process.env.WhitelistEmbeddingModelMaxToken, 10) || 8000;
-const safeMaxTokens = Math.floor(embeddingMaxToken * 0.85);
+const { inputMaxTokens, batchTargetTokens } = require('./modules/embeddingTokenBudget');
 const MAX_BATCH_ITEMS = parseInt(process.env.EMBEDDING_MAX_BATCH_ITEMS, 10) || 32; // Embedding 单批最大条数，可通过 env 控制
 const DEFAULT_CONCURRENCY = Math.max(1, parseInt(process.env.TAG_VECTORIZE_CONCURRENCY, 10) || 1); // 🌟 默认并发降为 1，严格排队，避免瞬间冲垮服务商（10 RPM 现金账户）
 const REQUEST_DELAY_MS = parseInt(process.env.EMBEDDING_REQUEST_DELAY_MS, 10) || 300; // 🌟 批次请求间防风暴延迟 (ms)
@@ -21,15 +20,21 @@ let lastRequestTimestamp = 0; // 上次真实发出请求的时刻，用于对�
 const requestTimestamps = [];
 
 let lastCooldownLogTime = 0;
+let rateLimitQueue = Promise.resolve();
 
-async function _waitForRateLimit() {
+function _waitForRateLimit() {
+    const turn = rateLimitQueue.then(_reserveRateLimitSlot);
+    rateLimitQueue = turn.catch(() => {});
+    return turn;
+}
+
+async function _reserveRateLimitSlot() {
     const now = Date.now();
     // 0. 对齐服务商 RPM 的最小请求间隔（每分钟最多 EMBEDDING_MAX_RPM 次）
     const elapsedSinceLast = now - lastRequestTimestamp;
     if (lastRequestTimestamp > 0 && elapsedSinceLast < MIN_REQUEST_INTERVAL_MS) {
         await new Promise(r => setTimeout(r, MIN_REQUEST_INTERVAL_MS - elapsedSinceLast));
     }
-    lastRequestTimestamp = Date.now();
     const currentTime = Date.now();
 
     // 1. 检查全局 429/403 冷却
@@ -51,6 +56,7 @@ async function _waitForRateLimit() {
         }
         if (requestTimestamps.length < MAX_RPS) {
             requestTimestamps.push(t);
+            lastRequestTimestamp = t;
             break;
         }
         // 达到 RPS 门限，平滑等待 100ms
@@ -186,9 +192,10 @@ function _getEmbeddingModelCandidates(config = {}) {
 async function _sendBatch(batchTexts, config = {}, batchNumber = 1) {
     const { default: fetch } = await import('node-fetch');
     const modelCandidates = _getEmbeddingModelCandidates(config);
-    const rawApiUrl = config?.apiUrl || process.env.EMBEDDING_API_URL || process.env.API_URL || '';
+    const upstream = require('./modules/trustRuntime').upstream();
+    const rawApiUrl = config?.apiUrl || process.env.EMBEDDING_API_URL || upstream.apiUrl || '';
     const apiUrl = String(rawApiUrl).replace(/\/+$/, '');
-    const apiKey = config?.apiKey || process.env.EMBEDDING_API_KEY || process.env.API_Key || '';
+    const apiKey = config?.apiKey || process.env.EMBEDDING_API_KEY || upstream.apiKey || '';
     const baseDelay = 1000;
 
     if (!apiUrl || !apiKey) {
@@ -259,6 +266,10 @@ async function _sendBatch(batchTexts, config = {}, batchNumber = 1) {
                         }
                         // 重试耗尽：记录后 break while，切到下一个候选模型（外层 for）
                         lastError = new Error(`API Error ${response.status}: ${responseBodyText.substring(0, 500)}`);
+                        if (response.status === 429) {
+                            lastError.status = 429;
+                            lastError.code = 'EMBEDDING_RATE_LIMITED';
+                        }
                         break;
                     }
                     throw new Error(`API Error ${response.status}: ${responseBodyText.substring(0, 500)}`);
@@ -368,13 +379,13 @@ async function getEmbeddingsBatch(texts, config) {
         const textTokens = typeof getTokenCount === 'function'
             ? getTokenCount(text)
             : encoding.encode(text).length;
-        if (textTokens > safeMaxTokens) {
-            console.warn(`[Embedding] ⚠️ Text at index ${i} exceeds token limit (${textTokens} > ${safeMaxTokens}), skipping.`);
+        if (textTokens > inputMaxTokens) {
+            console.warn(`[Embedding] ⚠️ Text at index ${i} exceeds token limit (${textTokens} > ${inputMaxTokens}), skipping.`);
             oversizeIndices.add(i);
             continue; // Skip oversize，但记录位置
         }
 
-        const isTokenFull = currentBatchTexts.length > 0 && (currentBatchTokens + textTokens > safeMaxTokens);
+        const isTokenFull = currentBatchTexts.length > 0 && (currentBatchTokens + textTokens > batchTargetTokens);
         const isItemFull = currentBatchTexts.length >= MAX_BATCH_ITEMS;
 
         if (isTokenFull || isItemFull) {
@@ -400,6 +411,7 @@ async function getEmbeddingsBatch(texts, config) {
     // 2. 🌊 第二步：并发执行器
     const batchResults = new Array(batches.length); // 预分配结果数组，保证顺序
     let cursor = 0; // 当前处理到的批次索引
+    let rateLimited = false; // 任一批在耗尽备援后仍遇 429 时，停止继续派发未启动批次
 
     // 定义 Worker：只要队列里还有任务，就不断抢任务做
     const worker = async (workerId) => {
@@ -409,6 +421,7 @@ async function getEmbeddingsBatch(texts, config) {
                 abortErr.name = 'AbortError';
                 throw abortErr;
             }
+            if (rateLimited) break;
             // 🔒 获取任务索引 (原子操作模拟)
             const batchIndex = cursor++;
             if (batchIndex >= batches.length) break; // 没任务了，下班
@@ -446,6 +459,9 @@ async function getEmbeddingsBatch(texts, config) {
                     abortErr.name = 'AbortError';
                     throw abortErr;
                 }
+                if (e?.status === 429 || e?.code === 'EMBEDDING_RATE_LIMITED') {
+                    rateLimited = true;
+                }
                 // 🛡️ 不再让单个 batch 失败导致整个 Promise.all 崩溃
                 // 而是记录失败，对应位置将填 null
                 console.error(`[Embedding] ❌ Batch ${batchIndex + 1} failed permanently: ${e.message}`);
@@ -480,10 +496,11 @@ async function getEmbeddingsBatch(texts, config) {
     let successCount = 0;
     let failCount = 0;
 
-    for (const result of batchResults) {
+    for (let i = 0; i < batchResults.length; i++) {
+        const result = batchResults[i];
         if (!result || !result.vectors) {
-            // 整个 batch 失败，对应位置保持 null
-            if (result) failCount += result.originalIndices.length;
+            // 整个 batch 失败或因 429 熔断跳过，对应位置保持 null
+            failCount += result ? result.originalIndices.length : batches[i].originalIndices.length;
             continue;
         }
         result.originalIndices.forEach((origIdx, vecIdx) => {

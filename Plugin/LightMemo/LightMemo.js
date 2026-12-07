@@ -44,7 +44,9 @@ class LightMemoPlugin {
         }
         if (dependencies.tdbKnowledgeManager) {
             this.tdbKnowledgeManager = dependencies.tdbKnowledgeManager;
-            console.log('[LightMemo] TDBKnowledgeManager injected. Cold knowledge base search enabled.');
+            console.log(this.tdbKnowledgeManager.initialized
+                ? '[LightMemo] Cold knowledge base search is ready.'
+                : '[LightMemo] Cold knowledge manager injected; search awaits initialization.');
         }
         if (dependencies.aiMemoBridge) {
             this.aiMemoBridge = dependencies.aiMemoBridge;
@@ -100,6 +102,11 @@ class LightMemoPlugin {
         try {
             if (/^(tagmemo[-_](ab|compare)|v91_compare)$/i.test(String(args.command || args.action || ''))) {
                 throw new RangeError('TagMemo A/B 已退休，请使用 memory_ab');
+            }
+                        if (['investigate', '调查'].includes(String(args.command || args.mode || '').toLowerCase())) {
+                const result = await require('../../modules/lightMemoInvestigation').investigate(args,
+                    () => this.vectorDBManager.listDistinctDiaries(), this.excludedFolders);
+                return this._normalizeToolResult(JSON.stringify(result));
             }
             const result = this._isMemoryABRequest(args)
                 ? await this.handleMemoryAB(args)
@@ -313,6 +320,9 @@ class LightMemoPlugin {
         if (!this.tdbKnowledgeManager) {
             return '冷知识库（TDBKnowledge）未启用或未注入，无法检索。';
         }
+        if (this.tdbKnowledgeManager.initialized === false) {
+            return '冷知识库尚未就绪，请查看服务启动日志中的迁移状态。';
+        }
         if (!query || !query.trim()) {
             throw new Error("冷知识库检索的 'query' 不能为空。");
         }
@@ -444,6 +454,9 @@ class LightMemoPlugin {
             } else if (typeof r.rerank_score === 'number' && !isNaN(r.rerank_score)) {
                 scoreValue = r.rerank_score;
                 scoreType = r.rerank_failed ? '混合' : 'Rerank';
+            } else if (r.retrievalEngine === 'warped_chunks' && Number.isFinite(r.warpedDistance)) {
+                scoreValue = -r.warpedDistance;
+                scoreType = '双曲 ANN · 负距离';
             } else if (typeof r.hybridScore === 'number' && !isNaN(r.hybridScore)) {
                 scoreValue = r.hybridScore;
                 scoreType = '混合';
@@ -455,7 +468,9 @@ class LightMemoPlugin {
                 scoreType = 'BM25';
             }
 
-            const scoreDisplay = scoreValue > 0
+            const scoreDisplay = scoreType === '双曲 ANN · 负距离'
+                ? `${scoreValue.toFixed(4)} (${scoreType})`
+                : scoreValue > 0
                 ? `${(scoreValue * 100).toFixed(1)}%(${scoreType})`
                 : 'N/A';
 
@@ -466,7 +481,7 @@ class LightMemoPlugin {
             }
             if (r.riverMemo) {
                 const river = r.riverMemo;
-                content += `    [RiverMemo Topology V3: ` +
+                content += `    [RiverMemo V5 · 双曲原生链路: ` +
                     `Ω=${Number(river.omega || 0).toFixed(3)}` +
                     `/${river.regime || 'unknown'}, ` +
                     `角色=${river.role || 'unknown'}, ` +

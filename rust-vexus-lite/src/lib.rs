@@ -1,6 +1,8 @@
 #![deny(clippy::all)]
 
 mod native_rerank;
+mod chunk_metric;
+mod cold_knowledge;
 mod text;
 mod global_chunks;
 mod light_memo;
@@ -16,6 +18,7 @@ mod memo_geometry;
 mod tag_consistency;
 mod memo_artifact_builder;
 mod memo_pipeline;
+mod warped_tag_field;
 mod memo_nnls;
 mod memo_projection;
 mod memo_sensing;

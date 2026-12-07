@@ -1,8 +1,10 @@
 // server.js
+const trust = require('./modules/trustRuntime');
+const { acceptsCallbackToken } = require('./modules/pluginCallbackCredential');
+const { createLocalHumanTool } = require('./modules/localHumanTool');
+const { once } = require('node:events');
+trust.bootstrapTrust(__dirname);
 const express = require('express');
-require('./modules/dotenvPatch.js'); // 应用 dotenv.parse 补丁以支持特殊字符
-const dotenv = require('dotenv');
-dotenv.config({ path: 'config.env' });
 const schedule = require('node-schedule');
 const lunarCalendar = require('chinese-lunar-calendar');
 const dayjs = require('dayjs');
@@ -113,7 +115,7 @@ const toolboxManager = require('./modules/toolboxManager.js');
 const dynamicToolRegistry = require('./modules/dynamicToolRegistry.js');
 const messageProcessor = require('./modules/messageProcessor.js');
 const knowledgeBaseManager = require('./KnowledgeBaseManager.js'); // 新增：引入统一知识库管理器
-const tdbKnowledgeManager = require('./TDBKnowledge.js'); // 新增：引入 TriviumDB 冷知识库管理器
+const tdbKnowledgeManager = require('./modules/nativeColdKnowledge');
 const pluginManager = require('./Plugin.js');
 const sarPromptManager = require('./modules/sarPromptManager.js');
 const taskScheduler = require('./routes/taskScheduler.js');
@@ -125,9 +127,9 @@ const basicAuth = require('basic-auth');
 const cors = require('cors'); // 引入 cors 模块
 
 const BLACKLIST_FILE = path.join(__dirname, 'ip_blacklist.json');
-const MAX_API_ERRORS = 5;
+
 let ipBlacklist = [];
-const apiErrorCounts = new Map();
+
 
 const loginAttempts = new Map();
 const tempBlocks = new Map();
@@ -139,7 +141,7 @@ const TEMP_BLOCK_DURATION = 30 * 60 * 1000; // 封禁30分钟（错误凭据触�
 const NO_CREDENTIAL_BLOCK_DURATION = 15 * 60 * 1000; // 封禁15分钟（无凭据DDoS触发）
 
 const ChatCompletionHandler = require('./modules/chatCompletionHandler.js');
-const ToolCallParser = require('./modules/vcpLoop/toolCallParser.js');
+
 
 const activeRequests = new Map(); // 新增：用于存储活动中的请求，以便中止
 
@@ -250,7 +252,7 @@ function destroyIdleSockets() {
     console.log(`[Server] Destroyed ${destroyedCount} idle socket(s).`);
 }
 
-async function closeHttpServerGracefully() {
+async function closeHttpServerGracefully(maxWaitMs = 5000) {
     if (!server || typeof server.close !== 'function') {
         return;
     }
@@ -260,6 +262,19 @@ async function closeHttpServerGracefully() {
     destroyIdleSockets();
 
     await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            console.warn(`[Server] server.close() still waiting on ${activeHttpRequests.size} active HTTP socket(s) after ${maxWaitMs}ms; proceeding to request drain/abort phase.`);
+            finish();
+        }, maxWaitMs);
+        if (typeof timer.unref === 'function') timer.unref();
+
         try {
             server.close((error) => {
                 if (error) {
@@ -267,11 +282,11 @@ async function closeHttpServerGracefully() {
                 } else {
                     console.log('[Server] HTTP server stopped accepting new connections.');
                 }
-                resolve();
+                finish();
             });
         } catch (error) {
             console.error('[Server] Failed to invoke server.close():', error);
-            resolve();
+            finish();
         }
     });
 }
@@ -351,23 +366,69 @@ async function abortAllActiveRequests(reason = '服务器正在关闭') {
     }
 }
 
-// 新增：定时清理 activeRequests 防止内存泄漏
+// 活跃请求（流式与非流式多轮工具循环共用）超时配置：
+// ActiveRequestIdleTimeoutMs：无推进空闲超时（默认 30 分钟；上游流输出或工具循环推进时自动续期）
+// ActiveRequestMaxLifetimeMs：单请求跨所有循环轮次的总寿命硬上限（默认 120 分钟；防止异常循环无限驻留）
+const ACTIVE_REQUEST_IDLE_TIMEOUT_MS = Math.max(
+    60 * 1000,
+    parseInt(process.env.ActiveRequestIdleTimeoutMs, 10) || 30 * 60 * 1000
+);
+const ACTIVE_REQUEST_MAX_LIFETIME_MS = Math.max(
+    ACTIVE_REQUEST_IDLE_TIMEOUT_MS,
+    parseInt(process.env.ActiveRequestMaxLifetimeMs, 10) || 120 * 60 * 1000
+);
+
+// 定时清理 activeRequests 防止内存泄漏，同时兼顾长耗时多轮工具活跃续期与总寿命硬上限
 setInterval(() => {
     const now = Date.now();
     for (const [id, context] of activeRequests.entries()) {
-        // 30分钟超时
-        if (now - (context.timestamp || 0) > 30 * 60 * 1000) {
-            console.log(`[Request Cleanup] Aborting and removing timed-out request: ${id}`);
-            if (context.abortController) {
+        const createdAt = context.timestamp || now;
+        const lastActivityAt = context.lastActivityAt || createdAt;
+        const totalElapsedMs = now - createdAt;
+        const idleElapsedMs = now - lastActivityAt;
+        const isMaxLifetimeExceeded = totalElapsedMs > ACTIVE_REQUEST_MAX_LIFETIME_MS;
+        const isIdleTimedOut = idleElapsedMs > ACTIVE_REQUEST_IDLE_TIMEOUT_MS;
+
+        if (isMaxLifetimeExceeded || isIdleTimedOut) {
+            const reason = isMaxLifetimeExceeded
+                ? `request_max_lifetime_timeout (${Math.round(totalElapsedMs / 60000)}min > ${Math.round(ACTIVE_REQUEST_MAX_LIFETIME_MS / 60000)}min)`
+                : `request_idle_timeout (idle ${Math.round(idleElapsedMs / 60000)}min > ${Math.round(ACTIVE_REQUEST_IDLE_TIMEOUT_MS / 60000)}min)`;
+            console.log(`[Request Cleanup] Aborting and removing timed-out request: ${id} [${reason}]`);
+            context.aborted = true;
+            context.abortReason = reason;
+            if (context.abortController && !context.abortController.signal.aborted) {
                 context.abortController.abort();
+            }
+            if (context.res && !context.res.writableEnded && !context.res.destroyed) {
+                try {
+                    if (context.res.headersSent && String(context.res.getHeader('Content-Type') || '').includes('text/event-stream')) {
+                        const timeoutNotice = isMaxLifetimeExceeded
+                            ? `\n\n> [!WARNING]\n> **请求总时长已达硬上限 (${Math.round(ACTIVE_REQUEST_MAX_LIFETIME_MS / 60000)} 分钟)，流已安全中止**。\n`
+                            : `\n\n> [!WARNING]\n> **请求连续空闲超过 ${Math.round(ACTIVE_REQUEST_IDLE_TIMEOUT_MS / 60000)} 分钟无推进，流已安全中止**。\n`;
+                        context.res.write(`data: ${JSON.stringify({
+                            id: `chatcmpl-VCP-request-timeout-${now}`,
+                            object: 'chat.completion.chunk',
+                            created: Math.floor(now / 1000),
+                            model: context.req?.body?.model || 'unknown',
+                            choices: [{ index: 0, delta: { content: timeoutNotice }, finish_reason: 'stop' }]
+                        })}\n\n`);
+                        context.res.write('data: [DONE]\n\n');
+                        context.res.end();
+                    } else if (!context.res.headersSent) {
+                        context.res.status(504).json({
+                            error: 'Gateway Timeout',
+                            message: `Request timed out: ${reason}`
+                        });
+                    }
+                } catch {
+                    try { context.res.destroy(); } catch { /* ignore */ }
+                }
             }
             activeRequests.delete(id);
         }
     }
 }, 60 * 1000); // 每分钟检查一次
 
-const ADMIN_USERNAME = process.env.AdminUsername;
-const ADMIN_PASSWORD = process.env.AdminPassword;
 
 const DEBUG_MODE = (process.env.DebugMode || "False").toLowerCase() === "true";
 const CHAT_LOG_ENABLED = (process.env.CHAT_LOG_ENABLED || "false").toLowerCase() === "true";
@@ -587,36 +648,6 @@ app.use((req, res, next) => {
     next();
 });
 
-// 新增：处理API错误并更新IP计数
-function handleApiError(req) {
-    let clientIp = req.ip;
-    if (clientIp && clientIp.substr(0, 7) === "::ffff:") {
-        clientIp = clientIp.substr(7);
-    }
-
-    // Don't blacklist the server itself.
-    if (clientIp === '127.0.0.1' || clientIp === '::1') {
-        console.log(`[Security] Ignored an API error from the local server itself (IP: ${clientIp}). This is to prevent self-blocking.`);
-        return;
-    }
-
-    if (!clientIp || ipBlacklist.includes(clientIp)) {
-        return; // 如果IP无效或已在黑名单中，则不处理
-    }
-
-    const currentErrors = (apiErrorCounts.get(clientIp) || 0) + 1;
-    apiErrorCounts.set(clientIp, currentErrors);
-    console.log(`[Security] IP ${clientIp} 出现API错误，当前计次: ${currentErrors}/${MAX_API_ERRORS}`);
-
-    if (currentErrors >= MAX_API_ERRORS) {
-        if (!ipBlacklist.includes(clientIp)) {
-            ipBlacklist.push(clientIp);
-            console.log(`[Security] IP ${clientIp} 已达到错误上限，已加入黑名单。`);
-            saveBlacklist(); // 异步保存，不阻塞当前请求
-            apiErrorCounts.delete(clientIp); // 从计数器中移除
-        }
-    }
-}
 
 // 新增：IP黑名单中间件
 app.use((req, res, next) => {
@@ -656,74 +687,23 @@ const specialModelRouter = require('./routes/specialModelRouter');
 // Mounted after general API authentication below.
 
 const port = process.env.PORT;
-const apiKey = process.env.API_Key;
-const apiUrl = process.env.API_URL;
-const serverKey = process.env.Key;
+const { apiKey, apiUrl } = trust.upstream();
+const serverKey = trust.apiKey();
 
 const cachedEmojiLists = new Map();
 
-// Authentication middleware for Admin Panel and Admin API
-const adminAuth = (req, res, next) => {
-    // This middleware protects both the Admin Panel static files and its API endpoints.
-    const isAdminPath = req.path.startsWith('/admin_api') || req.path.startsWith('/AdminPanel');
-
-    if (isAdminPath) {
-        // ========== 新增：允许登录页面和相关资源无需认证 ==========
-        const publicPaths = [
-            '/AdminPanel/login.html',
-            '/AdminPanel/VCPLogo2.png',
-            '/AdminPanel/favicon.ico',
-            '/AdminPanel/style.css',
-            '/AdminPanel/woff.css',
-            '/AdminPanel/font.woff2'
-        ];
-
-        // 验证登录的端点也需要特殊处理（允许无凭据时返回401而不是重定向）
-        const isVerifyEndpoint = req.path === '/admin_api/verify-login';
-
-        // ========== 新增：只读仪表板接口白名单（不计入登录失败次数）==========
-        const readOnlyDashboardPaths = [
-            '/admin_api/system-monitor',
-            '/admin_api/newapi-monitor',
-            '/admin_api/server-log',
-            '/admin_api/user-auth-code',
-            '/admin_api/weather'
-        ];
-        const isReadOnlyPath = readOnlyDashboardPaths.some(path => req.path.startsWith(path));
-        // ========== 新增结束 ==========
-
-        if (publicPaths.includes(req.path)) {
-            return next(); // 直接放行登录页面相关资源
-        }
-        // ========== 修复：AdminPanel 静态外壳不参与防暴力计数 ==========
-        // 只有 /admin_api/* 真实接口才需要防暴力破解。此前 /AdminPanel/ 下的
-        // 前端资源也计入「无凭据访问」计数，管理员 cookie 一过期，一次页面刷新
-        // 就能攒满 100 次从而被误伤封禁。这里把非 API 前端资源整体放行，
-        // 安全面不变：数据与操作全部收在 /admin_api/* 下。
-        const isAdminApiRequest = req.path.startsWith('/admin_api');
-        if (req.path.startsWith('/AdminPanel') && !isAdminApiRequest) {
-            return next();
-        }
-        // ========== 新增结束 ==========
+// The mount chooses the security domain; request spelling never chooses the credential.
+const dashboardPaths = ['/system-monitor', '/newapi-monitor', '/server-log', '/user-auth-code', '/weather'];
+function adminAuth(domain) {
+    const isApi = domain === 'api';
+    return async (req, res, next) => {
+        if (!isApi && (req.method === 'GET' || req.method === 'HEAD')) return next();
+        const pathname = req.path.toLowerCase();
+        const isReadOnlyPath = isApi && dashboardPaths.some(p => pathname === p || pathname.startsWith(p + '/'));
 
         let clientIp = req.ip;
         if (clientIp && clientIp.substr(0, 7) === "::ffff:") {
             clientIp = clientIp.substr(7);
-        }
-
-        // 1. 检查管理员凭据是否已配置 (这是最高优先级的安全检查)
-        if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
-            console.error('[AdminAuth] AdminUsername or AdminPassword not set in config.env. Admin panel is disabled.');
-            // 对API和页面请求返回不同的错误格式
-            if (req.path.startsWith('/admin_api') || (req.headers.accept && req.headers.accept.includes('application/json'))) {
-                res.status(503).json({
-                    error: 'Service Unavailable: Admin credentials not configured.',
-                    message: 'Please set AdminUsername and AdminPassword in the config.env file to enable the admin panel.'
-                });
-            } else {
-                res.status(503).send('<h1>503 Service Unavailable</h1><p>Admin credentials (AdminUsername, AdminPassword) are not configured in config.env. Please configure them to enable the admin panel.</p>');
-            }
-            return; // 停止进一步处理
         }
 
         // 2. 检查IP是否被临时封禁（仅对非只读接口生效）
@@ -756,7 +736,9 @@ const adminAuth = (req, res, next) => {
                     if (authValue.startsWith('Basic ')) {
                         const base64Credentials = authValue.substring(6);
                         const decodedCredentials = Buffer.from(base64Credentials, 'base64').toString('utf8');
-                        const [name, pass] = decodedCredentials.split(':');
+                        const separator = decodedCredentials.indexOf(':');
+                        const name = separator > 0 ? decodedCredentials.slice(0, separator) : '';
+                        const pass = separator > 0 ? decodedCredentials.slice(separator + 1) : '';
                         if (name && pass) {
                             credentials = { name, pass };
                         }
@@ -767,8 +749,12 @@ const adminAuth = (req, res, next) => {
             }
         }
 
-        // 4. 验证凭据
-        if (!credentials || credentials.name !== ADMIN_USERNAME || credentials.pass !== ADMIN_PASSWORD) {
+        // 4. 验证服务繁忙不代表密码错误，不参与封禁计数。
+        const adminVerified = credentials ? await trust.checkAdmin(credentials.name, credentials.pass) : false;
+        if (adminVerified === null) {
+            return res.setHeader('Retry-After', '1').status(503).json({ error: 'Admin credential verification unavailable. Retry shortly.' });
+        }
+        if (adminVerified !== true) {
             // 认证失败，处理登录尝试计数
             // 🌟 关键修复：只有当用户主动提供了凭据（但凭据错误）时才计入失败次数
             // 当 credentials 为 null 时（如 cookie 过期、用户登出后面板后台轮询），
@@ -819,41 +805,28 @@ const adminAuth = (req, res, next) => {
 
             // ========== 修改：根据请求类型决定响应方式 ==========
             // API 请求或验证端点：返回 401 JSON
-            if (isVerifyEndpoint || req.path.startsWith('/admin_api') ||
-                (req.headers.accept && req.headers.accept.includes('application/json'))) {
+            if (isApi || (req.headers.accept && req.headers.accept.includes('application/json'))) {
                 // 不设置 WWW-Authenticate 头，避免触发浏览器弹窗
                 return res.status(401).json({ error: 'Unauthorized' });
             }
-            // AdminPanel 页面请求：重定向到登录页面
-            else if (req.path.startsWith('/AdminPanel')) {
-                return res.redirect('/AdminPanel/login.html');
-            }
-            // 其他情况
-            else {
-                res.setHeader('WWW-Authenticate', 'Basic realm="Admin Panel"');
-                return res.status(401).send('<h1>401 Unauthorized</h1><p>Authentication required to access the Admin Panel.</p>');
-            }
-            // ========== 修改结束 ==========
+            return res.redirect('/AdminPanel/login.html');
         }
 
         // 4. 认证成功
         if (clientIp) {
             loginAttempts.delete(clientIp); // 成功后清除尝试记录
         }
+        if (isApi) res.locals.vcpAdminName = credentials.name;
         return next();
-    }
-
-    // 非管理面板路径，继续
-    return next();
-};
-// Apply admin authentication to all /AdminPanel and /admin_api routes.
-// This MUST come before serving static files to protect the panel itself.
-app.use(adminAuth);
+    };
+}
+const adminRoot = express.Router();
+app.use('/admin_api', adminAuth('api'), adminRoot, (_req, res) => res.sendStatus(404));
 
 // 🌟 AdminPanel 独立进程解耦：主进程不再直接提供 AdminPanel 页面
 // 访问主端口的 /AdminPanel 会被重定向到 PORT+1 的独立后台进程
 const ADMIN_PORT = parseInt(port) + 1;
-app.use('/AdminPanel', (req, res) => {
+app.use('/AdminPanel', adminAuth('panel'), (req, res) => {
     // 构建重定向 URL，保留原始路径和查询参数
     const host = req.hostname;
     const protocol = req.protocol;
@@ -865,13 +838,41 @@ app.use('/AdminPanel', (req, res) => {
 // Image server logic is now handled by the ImageServer plugin.
 
 
+{
+    const { createHash } = require('node:crypto');
+    const { loadMemoryThreadConfig } = require('./modules/memoryThreadConfig');
+    const { policy, concurrency, archiveDir, cacheNamespace } = loadMemoryThreadConfig(__dirname);
+    const service = require('./modules/memoryThreadBackend').createMemoryThreadBackend({
+        kbm: knowledgeBaseManager,
+        getRagPlugin: () => pluginManager.messagePreprocessors.get('RAGDiaryPlugin'),
+        getJevClient: () => require('./modules/jevClient'),
+        policy,
+        concurrency
+    });
+        require('./modules/lightMemoInvestigation').bindInvestigation(service);
+    require('./routes/memoryThreads').mountMemoryThreads(adminRoot, {
+        base: '/memory/threads',
+        service,
+        listDiaries: () => knowledgeBaseManager.listDistinctDiaries(),
+        authorize: (_req, res) => {
+            const name = res.locals.vcpAdminName;
+            return name ? { owner: `admin:${createHash('sha256').update(name).digest('hex')}` } : null;
+        },
+        archive: require('./modules/memoryThreadArchive').createMemoryThreadArchive(archiveDir),
+        cacheNamespace
+    });
+}
+
+// The scoped read credential terminates at the existing public search route.
+require('./routes/memorySearch').mountMemorySearch(app, {
+    grants: process.env.MEMORY_READ_GRANTS,
+    ranking: process.env.MEMORY_SEARCH_RANKING,
+    serverKey,
+    getBridge: () => pluginManager.messagePreprocessors.get('RAGDiaryPlugin')?.getContextBridge()
+});
+
 // General API authentication (Bearer token) - This was the original one, now adminAuth handles its paths
 app.use((req, res, next) => {
-    // Skip bearer token check for admin panel API and static files, as they use basic auth or no auth
-    if (req.path.startsWith('/admin_api') || req.path.startsWith('/AdminPanel')) {
-        return next();
-    }
-
     const imageServicePathRegex = /^\/pw=[^/]+\/images\//;
     if (imageServicePathRegex.test(req.path)) {
         return next();
@@ -883,7 +884,8 @@ app.use((req, res, next) => {
         return next();
     }
 
-    // Plugin callbacks require the same Bearer credential as other API calls.
+    // Scoped callback credentials are not valid for any other API route.
+    if (acceptsCallbackToken(req)) return next();
 
     const authHeader = req.headers.authorization;
     if (!serverKey || !authHeader || authHeader !== `Bearer ${serverKey}`) {
@@ -939,8 +941,8 @@ app.get('/v1/models', async (req, res) => {
 
         // 优先级链：X-VCP-Provider（按名，未知名→400）> X-VCP-API-URL/KEY 裸头 > env
         const resolved = providerRegistry.resolveForRequest(req.headers, {
-            url: process.env.API_URL || apiUrl,
-            key: process.env.API_Key || apiKey,
+            url: apiUrl,
+            key: apiKey,
         });
         if (!resolved.ok) {
             console.warn(`[VCPToolBox - /v1/models] ${resolved.error}`);
@@ -1109,7 +1111,7 @@ app.post('/v1/schedule_task', async (req, res) => {
 });
 
 // 新增：生命周期状态查询路由
-app.get('/admin_api/server/lifecycle', (req, res) => {
+adminRoot.get('/server/lifecycle', (req, res) => {
     res.status(200).json({
         status: 'success',
         lifecycle: getServerLifecycleStatus(),
@@ -1339,58 +1341,7 @@ app.post('/v1/chatvcp/completions', async (req, res) => {
 const protocolBridge = require('./routes/protocolBridge');
 app.use(protocolBridge);
 
-// 新增：人类直接调用工具的端点
-app.post('/v1/human/tool', async (req, res) => {
-    try {
-        const requestBody = req.body;
-        if (typeof requestBody !== 'string' || !requestBody.trim()) {
-            return res.status(400).json({ error: 'Request body must be a non-empty plain text.' });
-        }
-
-        const extractedToolBlock = ToolCallParser.extractNextToolBlock(requestBody);
-
-        if (!extractedToolBlock) {
-            return res.status(400).json({ error: 'Malformed request: Missing TOOL_REQUEST markers.' });
-        }
-
-        const parsedToolCall = ToolCallParser.parseBlock(extractedToolBlock.blockContent);
-
-        if (!parsedToolCall || !parsedToolCall.name) {
-            return res.status(400).json({ error: 'Malformed request: tool_name not found within the request block.' });
-        }
-
-        const requestedToolName = parsedToolCall.name;
-        const parsedToolArgs = parsedToolCall.args || {};
-
-        if (DEBUG_MODE) {
-            console.log(`[Human Tool Exec] Received tool call for: ${requestedToolName}`, parsedToolArgs);
-        }
-
-        // 直接调用插件管理器，并传递 requestIp 以支持分布式文件拉取
-        let clientIp = req.ip;
-        if (clientIp && clientIp.substr(0, 7) === "::ffff:") {
-            clientIp = clientIp.substr(7);
-        }
-        const result = await pluginManager.processToolCall(requestedToolName, parsedToolArgs, clientIp, 'human/tool');
-
-        // processToolCall 的结果已经是正确的对象格式
-        res.status(200).json(result);
-
-    } catch (error) {
-        console.error('[Human Tool Exec] Error processing direct tool call:', error.message);
-        handleApiError(req); // 新增：处理API错误计数
-
-        let errorObject;
-        try {
-            // processToolCall 抛出的错误是一个字符串化的JSON
-            errorObject = JSON.parse(error.message);
-        } catch (parseError) {
-            errorObject = { error: 'Internal Server Error', details: error.message };
-        }
-
-        res.status(500).json(errorObject);
-    }
-});
+// HumanTool is not mounted on the main HTTP application.
 
 
 // --- Admin API Router (Moved to routes/adminPanelRoutes.js) ---
@@ -1454,13 +1405,17 @@ async function initialize() {
     await knowledgeBaseManager.initialize(); // 在加载插件之前启动，确保服务就绪
     console.log('向量数据库初始化完成。');
 
-    console.log('开始初始化 TDB 冷知识库...');
-    await tdbKnowledgeManager.initialize();
-    console.log('TDB 冷知识库初始化完成。');
+    try {
+        await tdbKnowledgeManager.initialize();
+    } catch (error) {
+        console.warn('[VexusCold] Cold knowledge unavailable:', error.message);
+    }
 
     pluginManager.setProjectBasePath(__dirname);
     pluginManager.setVectorDBManager(knowledgeBaseManager); // 注入 knowledgeBaseManager
-    pluginManager.setTdbKnowledgeManager(tdbKnowledgeManager); // 注入冷知识库管理器
+    if (tdbKnowledgeManager.initialized || tdbKnowledgeManager.migrationTask) {
+        pluginManager.setTdbKnowledgeManager(tdbKnowledgeManager);
+    }
     await dynamicToolRegistry.initialize({
         pluginManager,
         projectBasePath: __dirname,
@@ -1478,10 +1433,9 @@ async function initialize() {
     pluginManager.setWebSocketServer(webSocketServer);
 
     await pluginManager.initializeServices(app, adminPanelRoutes, __dirname);
-    // 在所有服务插件都注册完路由后，再将 adminApiRouter 挂载到主 app 上
-    app.use('/admin_api', adminPanelRoutes);
-    // 挂载 VCP 论坛 API 路由
-    app.use('/admin_api/forum', forumApiRoutes);
+    // Register children only on the authenticated parent (including late plugin routes).
+    adminRoot.use(adminPanelRoutes);
+    adminRoot.use('/forum', forumApiRoutes);
     console.log('服务类插件初始化完成，管理面板 API 路由和 VCP 论坛 API 路由已挂载。');
 
     // --- 新增：通用依赖注入 ---
@@ -1565,6 +1519,37 @@ async function initialize() {
 
 // Store the server instance globally so it can be accessed by gracefulShutdown
 let server;
+let humanServer;
+
+async function startHumanListener() {
+    const settings = trust.humanToolConfig();
+    if (!settings) {
+        console.log('[Server] HumanTool not listening: no valid credential and tool allowlist.');
+        return;
+    }
+    const humanPort = process.env.HUMAN_TOOL_PORT ? Number(process.env.HUMAN_TOOL_PORT) : Number(port) + 2;
+    if (!Number.isInteger(humanPort) || humanPort < 1 || humanPort > 65535) throw new Error('Invalid HUMAN_TOOL_PORT');
+    const keyPath = process.env.HUMAN_TOOL_TLS_KEY_PATH;
+    const certPath = process.env.HUMAN_TOOL_TLS_CERT_PATH;
+    let tls;
+    if (keyPath || certPath) {
+        if (!keyPath || !certPath || !path.isAbsolute(keyPath) || !path.isAbsolute(certPath)) throw new Error('HumanTool TLS requires absolute paths');
+        tls = { key: await fs.readFile(keyPath), cert: await fs.readFile(certPath) };
+    }
+    const listener = createLocalHumanTool({ ...settings, tls, dispatch(name, args) {
+        if (isServerDraining()) throw new Error('HumanTool action unavailable');
+        return pluginManager.processToolCall(name, args, null, 'human/tool');
+    } });
+    const protocol = tls ? 'HTTPS' : 'HTTP';
+    if (!listener) {
+        console.log(`[Server] HumanTool not listening: ${protocol} tool allowlist is empty.`);
+        return;
+    }
+    listener.server.listen({ port: humanPort });
+    await once(listener.server, 'listening');
+    humanServer = listener.server;
+    console.log(`[Server] Independent HumanTool listener ready. ${protocol} port ${humanPort} (all interfaces).`);
+}
 
 async function startServer() {
     await loadBlacklist(); // 新增：在服务器启动时加载IP黑名单
@@ -1617,6 +1602,12 @@ async function startServer() {
     await import('node-fetch');
     console.log('[Server] node-fetch 模块预热完毕，准备处理请求。');
 
+    try {
+        await startHumanListener();
+    } catch (error) {
+        const code = typeof error.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : 'INVALID_CONFIGURATION';
+        console.warn(`[Server] HumanTool listener disabled (${code}); main service will continue.`);
+    }
     server = app.listen(port, () => {
         // 🌟 禁用 Node.js HTTP Server 默认的 300 秒 (300,000ms) 请求超时限制，以彻底解决长思考链/深度思考模型的流式断联问题
         server.requestTimeout = 0;
@@ -1624,7 +1615,7 @@ async function startServer() {
         server.headersTimeout = 0;
 
         console.log(`中间层服务器正在监听端口 ${port}`);
-        console.log(`API 服务器地址: ${apiUrl}`);
+
 
         server.on('connection', (socket) => {
             trackedSockets.add(socket);
@@ -1649,7 +1640,7 @@ async function startServer() {
 
         // Initialize the new WebSocketServer
         if (DEBUG_MODE) console.log('[Server] Initializing WebSocketServer...');
-        const vcpKeyValue = pluginManager.getResolvedPluginConfigValue('VCPLog', 'VCP_Key') || process.env.VCP_Key;
+        const vcpKeyValue = trust.websocketKey();
         const distributedMusicPlaylistSyncEnabled = (process.env.DISTRIBUTED_MUSIC_PLAYLIST_SYNC_ENABLED || 'false').toLowerCase() === 'true';
         const webSocketHeartbeatEnabled = (process.env.WEBSOCKET_HEARTBEAT_ENABLED || 'false').toLowerCase() === 'true';
         webSocketServer.initialize(server, {
@@ -1685,6 +1676,8 @@ async function gracefulShutdown(exitCode = 0, reason = 'signal') {
     shutdownReason = reason;
     shutdownStartedAt = Date.now();
     serverLifecycleState = SERVER_LIFECYCLE.DRAINING;
+    humanServer?.close();
+    humanServer?.closeAllConnections();
 
     console.log(`[Server] Initiating graceful shutdown. reason=${reason}, exitCode=${exitCode}`);
     console.log(`[Server][ShutdownTrace] Phase 0/10 - shutdown requested. activeRequests=${activeRequests.size}`);
@@ -1725,6 +1718,19 @@ async function gracefulShutdown(exitCode = 0, reason = 'signal') {
                 console.log(`[Server][ShutdownTrace] Phase 4/10 - abort skipped, no remaining active requests`);
             }
 
+            if (activeHttpRequests.size > 0) {
+                console.warn(`[Server] Destroying ${activeHttpRequests.size} remaining active HTTP socket(s) after drain phase.`);
+                for (const socket of activeHttpRequests) {
+                    try {
+                        if (!socket.destroyed) socket.destroy();
+                    } catch (err) {
+                        console.error('[Server] Failed to destroy remaining socket:', err.message);
+                    }
+                }
+                activeHttpRequests.clear();
+            }
+            destroyIdleSockets();
+
             serverLifecycleState = SERVER_LIFECYCLE.SHUTTING_DOWN;
             console.log(`[Server][ShutdownTrace] Phase 5/10 - lifecycle switched to SHUTTING_DOWN`);
 
@@ -1747,7 +1753,19 @@ async function gracefulShutdown(exitCode = 0, reason = 'signal') {
 
             if (pluginManager) {
                 console.log(`[Server][ShutdownTrace] Phase 8/10 - pluginManager.shutdownAllPlugins start`);
-                await pluginManager.shutdownAllPlugins();
+                let pluginShutdownTimer = null;
+                await Promise.race([
+                    pluginManager.shutdownAllPlugins(),
+                    new Promise((resolve) => {
+                        pluginShutdownTimer = setTimeout(() => {
+                            console.warn('[Server] pluginManager.shutdownAllPlugins timed out after 10000ms; continuing to Phase 9.');
+                            resolve();
+                        }, 10000);
+                        if (typeof pluginShutdownTimer.unref === 'function') pluginShutdownTimer.unref();
+                    })
+                ]).finally(() => {
+                    if (pluginShutdownTimer) clearTimeout(pluginShutdownTimer);
+                });
                 console.log(`[Server][ShutdownTrace] Phase 8/10 - pluginManager.shutdownAllPlugins done`);
             } else {
                 console.log(`[Server][ShutdownTrace] Phase 8/10 - pluginManager shutdown skipped`);
@@ -1759,14 +1777,8 @@ async function gracefulShutdown(exitCode = 0, reason = 'signal') {
                 console.log(`[Server][ShutdownTrace] Phase 8/10 - toolCallRecordStore.shutdown done`);
             }
 
-            if (tdbKnowledgeManager) {
-                console.log(`[Server][ShutdownTrace] Phase 9/10 - tdbKnowledgeManager.shutdown start`);
-                await tdbKnowledgeManager.shutdown();
-                console.log(`[Server][ShutdownTrace] Phase 9/10 - tdbKnowledgeManager.shutdown done`);
-            } else {
-                console.log(`[Server][ShutdownTrace] Phase 9/10 - tdbKnowledgeManager shutdown skipped`);
-            }
 
+            await tdbKnowledgeManager.shutdown();
             if (knowledgeBaseManager) {
                 console.log(`[Server][ShutdownTrace] Phase 9/10 - knowledgeBaseManager.shutdown start`);
                 await knowledgeBaseManager.shutdown();

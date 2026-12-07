@@ -50,6 +50,8 @@ export interface GlobalConfig {
   maxHistory: number;
   contextTtl: number;
   globalSystemPrompt: string;
+  nativeFcEnabled: boolean;
+  nativeFcDescription: string;
   delegationMaxRounds: number;
   delegationTimeout: number;
   delegationSystemPrompt: string;
@@ -344,6 +346,8 @@ function normalizeConfigPayload(payload: unknown): AgentAssistantConfigResponse 
       ],
       24
     ),
+    nativeFcEnabled: source.nativeFcEnabled === true,
+    nativeFcDescription: pickString(source, ["nativeFcDescription"]),
     globalSystemPrompt: pickString(source, [
       "globalSystemPrompt",
       "global_system_prompt",
@@ -496,6 +500,8 @@ export function useAgentAssistantConfig() {
     maxHistory: 7,
     contextTtl: 24,
     globalSystemPrompt: "",
+    nativeFcEnabled: false,
+    nativeFcDescription: "",
     delegationMaxRounds: 15,
     delegationTimeout: 300000,
     delegationSystemPrompt: "",
@@ -544,6 +550,8 @@ export function useAgentAssistantConfig() {
         maxHistory: Number(data.maxHistoryRounds) || 7,
         contextTtl: Number(data.contextTtlHours) || 24,
         globalSystemPrompt: data.globalSystemPrompt || "",
+        nativeFcEnabled: data.nativeFcEnabled === true,
+        nativeFcDescription: data.nativeFcDescription ?? "",
         delegationMaxRounds: Number(data.delegationMaxRounds) || 15,
         delegationTimeout: Number(data.delegationTimeout) || 300000,
         delegationSystemPrompt: data.delegationSystemPrompt || "",
@@ -687,6 +695,8 @@ export function useAgentAssistantConfig() {
         maxHistoryRounds: globalConfig.value.maxHistory,
         contextTtlHours: globalConfig.value.contextTtl,
         globalSystemPrompt: globalConfig.value.globalSystemPrompt,
+        nativeFcEnabled: globalConfig.value.nativeFcEnabled,
+        nativeFcDescription: globalConfig.value.nativeFcDescription,
         delegationMaxRounds: globalConfig.value.delegationMaxRounds,
         delegationTimeout: globalConfig.value.delegationTimeout,
         delegationSystemPrompt: globalConfig.value.delegationSystemPrompt,

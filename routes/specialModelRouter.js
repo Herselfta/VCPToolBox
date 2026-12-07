@@ -1,13 +1,12 @@
 // routes/specialModelRouter.js
 const express = require('express');
-const dotenv = require('dotenv');
 
-dotenv.config({ path: 'config.env' });
+
+
 
 const router = express.Router();
 const providerRegistry = require('../modules/providerRegistry.js');
-const API_URL = process.env.API_URL;
-const API_KEY = process.env.API_Key;
+const { apiUrl: API_URL, apiKey: API_KEY } = require('../modules/trustRuntime').upstream();
 const DEBUG_MODE = (process.env.DebugMode || "False").toLowerCase() === "true";
 const http = require('http');
 const https = require('https');
@@ -89,8 +88,8 @@ router.post('/v1/chat/completions', async (req, res) => {
     try {
         // 优先级链：X-VCP-Provider > X-VCP-API-URL/KEY 裸头 > env
         const resolved = providerRegistry.resolveForRequest(req.headers, {
-            url: process.env.API_URL || API_URL,
-            key: process.env.API_Key || API_KEY,
+            url: API_URL,
+            key: API_KEY,
         });
         if (!resolved.ok) {
             return res.status(resolved.status).json({ error: resolved.error });
@@ -147,8 +146,8 @@ router.post('/v1/embeddings', async (req, res) => {
 
         // 优先级链：X-VCP-Provider > X-VCP-API-URL/KEY 裸头 > env
         const resolved = providerRegistry.resolveForRequest(req.headers, {
-            url: process.env.API_URL || API_URL,
-            key: process.env.API_Key || API_KEY,
+            url: API_URL,
+            key: API_KEY,
         });
         if (!resolved.ok) {
             return res.status(resolved.status).json({ error: resolved.error });

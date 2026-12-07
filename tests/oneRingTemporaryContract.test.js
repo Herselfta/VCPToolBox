@@ -29,6 +29,7 @@ function loadRing() {
                 return { getClientTimestampBindingsFromConfig: () => ({ bindings: [], rawCount: 0 }) };
             }
             if (name.startsWith('./') || name === 'chokidar') return {};
+            if (name.startsWith('.')) return require(path.resolve(path.dirname(filename), name));
             return require(name);
         }
     };
@@ -112,4 +113,12 @@ test('final metadata recovery honors temporary contract over attached metadata a
     assert.equal(meta.lastUserTimestamp, '2026-10-10 12:00:00');
     assert.match(messages[2].content, /发送于VCPChat/);
     assert.equal(ring.extractMetaFromMessages(JSON.parse(JSON.stringify(messages))).frontendSource, 'VCPMobile');
+});
+
+test('resolveDefaultUserName prefers ONERING_USER_NAME, then VarUser, then Ryan fallback', () => {
+    const ring = loadRing();
+    assert.equal(ring.resolveDefaultUserName({ ONERING_USER_NAME: 'Alice', VarUser: 'Bob' }, { VarUser: 'Charlie' }), 'Alice');
+    assert.equal(ring.resolveDefaultUserName({ ONERING_USER_NAME: '   ' }, { VarUser: 'Bob' }), 'Bob');
+    assert.equal(ring.resolveDefaultUserName({ VarUser: 'Carol' }, {}), 'Carol');
+    assert.equal(ring.resolveDefaultUserName({}, {}), 'Ryan');
 });

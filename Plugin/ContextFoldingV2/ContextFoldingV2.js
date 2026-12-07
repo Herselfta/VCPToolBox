@@ -7,6 +7,7 @@ const path = require('path');
 const dotenv = require('dotenv');
 const chokidar = require('chokidar');
 const { findLastRealUserMessage } = require('../../modules/messageProcessor.js');
+const { projectContextEmbeddingInput } = require('../../modules/contextEmbeddingInput');
 
 const FOLDING_PREFIX = '[VCP上下文语义折叠-本层摘要:';
 // 使用 [\s\S]+? 而非 .+? 以兼容模型输出多行摘要的情况
@@ -73,8 +74,9 @@ class ContextFoldingV2 {
         }
 
         const isPlaceholder = (val) => !val || val.startsWith('YOUR_') || val.includes('_API_');
-        this.apiUrl = !isPlaceholder(localEnv.API_URL) ? localEnv.API_URL : process.env.API_URL;
-        this.apiKey = !isPlaceholder(localEnv.API_Key) ? localEnv.API_Key : process.env.API_Key;
+        const upstream = require('../../modules/trustRuntime').upstream();
+        this.apiUrl = !isPlaceholder(localEnv.API_URL) ? localEnv.API_URL : upstream.apiUrl;
+        this.apiKey = !isPlaceholder(localEnv.API_Key) ? localEnv.API_Key : upstream.apiKey;
 
         this.summaryModel = localEnv.FOLDING_SUMMARY_MODEL || process.env.FOLDING_SUMMARY_MODEL || 'gemini-3.1-flash-lite-preview';
         this.summarySystemPrompt = (localEnv.FOLDING_SUMMARY_SYSTEM_PROMPT || process.env.FOLDING_SUMMARY_SYSTEM_PROMPT || '').replace(/\\n/g, '\n');
@@ -260,24 +262,26 @@ class ContextFoldingV2 {
                 if (!sanitized || sanitized.length < 10) continue;
 
                 const hash = store.hashContent(sanitized);
+                const embeddingInput = projectContextEmbeddingInput(sanitized, 'assistant');
+                const vectorInputHash = store.hashContent(embeddingInput);
 
                 // 获取块向量（store → 精确缓存 → fuzzy缓存 → embedding API）
                 // 与上下文参考向量使用同一条折叠专用向量化路径，避免候选 assistant 块因微小文本差异重复向量化。
                 let blockVector = null;
                 const entry = store.getEntry(hash);
 
-                if (entry && entry.vector) {
+                if (entry?.vector && (entry.vector_input_hash ?? hash) === vectorInputHash) {
                     blockVector = entry.vector;
                 } else {
-                    // 🌟 优先从批量预取结果取向量（已统一批量计算），取不到才单个兜底
-                    blockVector = prefetchedVectors ? (prefetchedVectors.get(hash) || null) : null;
+                    blockVector = prefetchedVectors.get(hash) || null;
                     if (!blockVector) {
-                        blockVector = await this._embedTextForFolding(sanitized, bridge, 'assistant_candidate');
+                        blockVector = await this._embedTextForFolding(embeddingInput, bridge, 'assistant_candidate');
                     }
                     if (blockVector) {
                         store.upsertVector(hash, {
                             textPreview: sanitized.substring(0, 80),
-                            vector: blockVector
+                            vector: blockVector,
+                            vectorInputHash
                         });
                     }
                 }
@@ -373,12 +377,10 @@ class ContextFoldingV2 {
         // 向量化
         // ContextFoldingV2 在 RAGDiaryPlugin 之后执行：先尝试精确缓存，再尝试高阈值 fuzzy 复用 RAG 刚生成的近似向量，
         // 最后才触发 Embedding API，避免“最新 AI 发言仅有微小文本差异却重复向量化”。
-        // 🌟 批量折叠嵌入：user/AI 都先查缓存/fuzzy（不触发网络），只有真正未命中的文本才收进一次 embedBatch 批量请求，
-        //    大幅减少“每轮 2 个单发”的 embedding 调用（10 RPM 服务商不可被打穿）。
         const [userVec, aiVec] = await this._embedTextsForFoldingBulk(
             [
-                { text: sanitizedUser, label: 'user_context' },
-                { text: sanitizedAi, label: 'assistant_context' }
+                { text: projectContextEmbeddingInput(sanitizedUser, 'user'), label: 'user_context' },
+                { text: projectContextEmbeddingInput(sanitizedAi, 'assistant'), label: 'assistant_context' }
             ],
             bridge
         );
@@ -412,29 +414,30 @@ class ContextFoldingV2 {
             const sanitized = bridge.sanitize(this._sanitizeOneRingMarkers(content), 'assistant');
             if (!sanitized || sanitized.length < 10) continue;
             const hash = store.hashContent(sanitized);
+            const embeddingInput = projectContextEmbeddingInput(sanitized, 'assistant');
+            const vectorInputHash = store.hashContent(embeddingInput);
 
-            // 已在 store 缓存或本次已收集 → 跳过
             const entry = store.getEntry(hash);
-            if (entry && entry.vector) continue;
+            if (entry?.vector && (entry.vector_input_hash ?? hash) === vectorInputHash) continue;
             if (seen.has(hash)) continue;
             seen.add(hash);
 
             // 精确缓存命中（不触发网络）
             if (typeof bridge.getEmbeddingFromCache === 'function') {
-                const exact = bridge.getEmbeddingFromCache(sanitized);
+                const exact = bridge.getEmbeddingFromCache(embeddingInput);
                 if (exact) { map.set(hash, exact); continue; }
             }
 
             // 高阈值 fuzzy 复用（不触发网络）——与单发路径同语义
             if (typeof bridge.getFuzzyEmbeddingFromCache === 'function') {
-                const fuzzy = bridge.getFuzzyEmbeddingFromCache(sanitized, this._getFuzzyEmbeddingOptions());
+                const fuzzy = bridge.getFuzzyEmbeddingFromCache(embeddingInput, this._getFuzzyEmbeddingOptions());
                 if (fuzzy && fuzzy.vector) {
                     map.set(hash, fuzzy.vector);
                     continue;
                 }
             }
 
-            missing.push({ hash, text: sanitized });
+            missing.push({ hash, text: embeddingInput });
         }
 
         if (missing.length > 0) {

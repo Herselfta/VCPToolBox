@@ -1,5 +1,8 @@
 'use strict';
 
+const { guardMarkdownDataImagesForUpstream } = require('./markdownDataImageGuard.js');
+const { projectNativeToolResultMedia } = require('./nativeToolResultMedia.js');
+
 let lastTimestampMs = 0;
 const START_PREFIX = '<<<[VCP_TOOL_BATCH_START:';
 const END_PREFIX = '<<<[VCP_TOOL_BATCH_END:';
@@ -101,9 +104,26 @@ function projectBatchWrapperText(text, role) {
     return text;
 }
 
-/** Request-only copy; media, tool arguments and all other fields remain untouched. */
+const DISPLAY_NAME_ROLES = new Set(['system', 'developer', 'user', 'assistant']);
+
+/** Request-only projection. Preserve native tool/function names and internal history. */
 function projectToolBatchForUpstream(body) {
     if (!body || !Array.isArray(body.messages)) return body;
+    const projected = guardMarkdownDataImagesForUpstream(projectBatchWrappersForUpstream(body));
+    let changed = false;
+    const messages = projected.messages.map(message => {
+        if (!message || !DISPLAY_NAME_ROLES.has(message.role) || !Object.hasOwn(message, 'name')) {
+            return message;
+        }
+        const outboundMessage = { ...message };
+        delete outboundMessage.name;
+        changed = true;
+        return outboundMessage;
+    });
+    return projectNativeToolResultMedia(changed ? { ...projected, messages } : projected);
+}
+
+function projectBatchWrappersForUpstream(body) {
     return {
         ...body,
         messages: body.messages.map(message => {
@@ -128,4 +148,27 @@ function projectToolBatchForUpstream(body) {
     };
 }
 
-module.exports = { formatToolResultBatch, createBatchStartScanner, findBatchEnd, projectToolBatchForUpstream };
+async function buildToolPayloadMessage(groups, translateMedia) {
+    const header = '<!-- VCP_TOOL_PAYLOAD -->\nResults:';
+    const footer = '<!-- VCP_TOOL_PAYLOAD_END -->';
+    const label = (group, index) => `[${index + 1}] ${String(group.name || '工具').replace(/[\r\n]+/g, ' ')}`;
+    const plainText = groups.every(group =>
+        group.parts.every(part => part?.type === 'text' && typeof part.text === 'string'));
+    if (plainText) {
+        const sections = groups.map((group, index) => {
+            const text = group.parts.map(part => part.text).join('\n\n');
+            return groups.length > 1 ? `${label(group, index)}\n${text}` : text;
+        });
+        const text = sections.join('\n\n');
+        const separator = groups.length > 1 ? '\n' : ' ';
+        return { role: 'user', content: `${header}${text ? separator + text : ''}\n${footer}` };
+    }
+    const parts = [{ type: 'text', text: header }, ...groups.flatMap((group, index) =>
+        groups.length > 1 ? [{ type: 'text', text: label(group, index) }, ...group.parts] : group.parts)];
+    const translated = translateMedia ? await translateMedia(parts) : parts;
+    return { role: 'user', content: [...translated, { type: 'text', text: footer }] };
+}
+
+module.exports = {
+    formatToolResultBatch, createBatchStartScanner, findBatchEnd, projectToolBatchForUpstream, buildToolPayloadMessage
+};

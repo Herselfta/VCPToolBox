@@ -36,6 +36,20 @@
         <UiField label="时间线与摘要模型">
           <UiInput v-model="config.model" placeholder="例如 gpt-4.1-mini" />
         </UiField>
+        <UiField
+          label="模型请求超时（分钟）"
+          for-id="timeline-model-timeout"
+          description="每次模型请求的等待上限。默认 2 分钟，最多 10 分钟，支持小数。"
+        >
+          <UiInput
+            id="timeline-model-timeout"
+            v-model="modelTimeoutMinutes"
+            type="number"
+            :min="minModelTimeoutMs / msPerMinute"
+            :max="maxModelTimeoutMs / msPerMinute"
+            step="any"
+          />
+        </UiField>
         <UiField label="默认最大展开 K">
           <UiInput v-model.number="config.defaultExpandK" type="number" min="1" max="100" />
         </UiField>
@@ -57,9 +71,42 @@
         <UiField label="忽略目录（逗号分隔）">
           <UiInput v-model="ignoreFolders" placeholder="node_modules,.git" />
         </UiField>
-        <UiField class="wide" label="一句话摘要自定义提示词（留空使用内置提示词）">
-          <UiTextarea v-model="config.summaryPrompt" rows="3" />
+        <UiField class="wide" :label="`月度时间线生成自定义提示词（留空使用内置提示词，支持 ${'{{agentName}}'} 与 ${'{{month}}'}）`">
+          <UiTextarea
+            v-model="config.timelinePrompt"
+            rows="4"
+            :placeholder="`留空使用内置提示词；分段整理与多段归并共用此系统提示词，可用 ${'{{agentName}}'}（或 ${'{{agent}}'}）代表角色名、${'{{month}}'} 代表 YYYY-MM 月份。`"
+          />
         </UiField>
+        <UiField class="wide" :label="`一句话摘要自定义提示词（留空使用内置提示词，支持 ${'{{agentName}}'} 与 ${'{{month}}'}）`">
+          <UiTextarea
+            v-model="config.summaryPrompt"
+            rows="3"
+            :placeholder="`留空使用内置提示词；可用 ${'{{agentName}}'}（或 ${'{{agent}}'}）代表角色名、${'{{month}}'} 代表 YYYY-MM 月份。`"
+          />
+        </UiField>
+        <UiField class="wide" :label="`月度正文精简自定义提示词（留空使用内置提示词，支持 ${'{{agentName}}'} 与 ${'{{month}}'}）`">
+          <UiTextarea
+            v-model="config.compactPrompt"
+            rows="3"
+            :placeholder="`留空使用内置提示词；用于下方编辑器的“精简当前 Timeline 内容”（自动保留首行日期署名与末尾 Tag 行），可用 ${'{{agentName}}'} 与 ${'{{month}}'}。`"
+          />
+        </UiField>
+      </div>
+      <div v-if="config.autoSync" class="config-grid">
+        <h4 class="wide">自动巡检</h4>
+        <label class="toggle-row">
+          <AppCheckbox v-model="config.autoSync.enabled" />
+          <span><strong>启用自动巡检</strong><small>仅处理当月和上月。</small></span>
+        </label>
+        <UiField label="巡检 Agent 名单（逗号分隔）">
+          <UiInput v-model="autoSyncAgents" placeholder="填写 Agent 名称" />
+        </UiField>
+        <small class="wide">
+          {{ config.autoSync.maxConcurrentAgents > 0
+            ? `已保存名单最多同时巡检 ${config.autoSync.maxConcurrentAgents} 个 Agent`
+            : '已保存名单为空，不执行巡检' }}。上限随名单自动调整，最多 3 个，不影响手动生成。保存后需重启 vcp-main 才能完整应用巡检设置。
+        </small>
       </div>
       <div class="syntax-help">
         <span>月度总览（放系统提示词稳定区）：</span>
@@ -255,24 +302,33 @@ import UiSelect from '@/components/ui/UiSelect.vue'
 import UiTextarea from '@/components/ui/UiTextarea.vue'
 import { showMessage } from '@/utils'
 
+const msPerMinute = 60_000
+const minModelTimeoutMs = 100
+const maxModelTimeoutMs = 600_000
+
 const defaults: VcpTimelineConfig = {
   enabled: true,
   defaultExpandK: 3,
   defaultThreshold: 0.5,
   model: '',
+  modelTimeoutMs: 2 * msPerMinute,
   maxContextTokens: 60000,
   maxOutputTokens: 4000,
   maxConcurrentTasks: 3,
   publicFolderPrefixes: ['公共'],
   ignoreFolders: ['node_modules', '.git'],
+  timelinePrompt: '',
   summaryPrompt: '',
+  compactPrompt: '',
   aliases: {},
   agentFolders: {},
 }
 
 const config = ref<VcpTimelineConfig>(structuredClone(defaults))
+const modelTimeoutMinutes = ref<string | number>(defaults.modelTimeoutMs / msPerMinute)
 const publicPrefixes = ref('公共')
 const ignoreFolders = ref('node_modules,.git')
+const autoSyncAgents = ref('')
 const agents = ref<string[]>([])
 const selectedAgent = ref('')
 const newAgentName = ref('')
@@ -345,6 +401,13 @@ function commaList(value: string) {
   return value.split(/[,，]/).map(item => item.trim()).filter(Boolean)
 }
 
+function normalizedModelTimeoutMs() {
+  const draft = String(modelTimeoutMinutes.value).trim()
+  const minutes = Number(draft)
+  if (!draft || !Number.isFinite(minutes)) return config.value.modelTimeoutMs ?? defaults.modelTimeoutMs
+  return Math.min(maxModelTimeoutMs, Math.max(minModelTimeoutMs, Math.round(minutes * msPerMinute)))
+}
+
 function normalizedConfig(): VcpTimelineConfig {
   const aliasesMap: Record<string, string[]> = { ...config.value.aliases }
   if (selectedAgent.value) {
@@ -378,9 +441,18 @@ function normalizedConfig(): VcpTimelineConfig {
     publicFolderPrefixes: commaList(publicPrefixes.value),
     ignoreFolders: commaList(ignoreFolders.value),
     model: String(config.value.model || '').trim(),
+    modelTimeoutMs: normalizedModelTimeoutMs(),
+    timelinePrompt: String(config.value.timelinePrompt || '').trim(),
     summaryPrompt: String(config.value.summaryPrompt || '').trim(),
+    compactPrompt: String(config.value.compactPrompt || '').trim(),
     aliases: aliasesMap,
     agentFolders: agentFoldersMap,
+    ...(config.value.autoSync ? {
+      autoSync: {
+        ...config.value.autoSync,
+        agents: [...new Set(commaList(autoSyncAgents.value))],
+      },
+    } : {}),
   }
 }
 
@@ -455,6 +527,8 @@ async function loadAll() {
       vcpTimelineApi.listAgents(),
     ])
     config.value = structuredClone(configResponse.config)
+    modelTimeoutMinutes.value = (config.value.modelTimeoutMs ?? defaults.modelTimeoutMs) / msPerMinute
+    autoSyncAgents.value = config.value.autoSync?.agents.join(', ') ?? ''
     publicPrefixes.value = config.value.publicFolderPrefixes.join(',')
     ignoreFolders.value = config.value.ignoreFolders.join(',')
     agents.value = agentResponse.agents || []
@@ -472,6 +546,8 @@ async function saveConfig() {
   try {
     const response = await vcpTimelineApi.saveConfig(normalizedConfig())
     config.value = structuredClone(response.config)
+    modelTimeoutMinutes.value = (config.value.modelTimeoutMs ?? defaults.modelTimeoutMs) / msPerMinute
+    autoSyncAgents.value = config.value.autoSync?.agents.join(', ') ?? ''
       if (selectedAgent.value) {
         currentAliases.value = [...(config.value.aliases?.[selectedAgent.value] || [])]
         foldersCustomized.value = Array.isArray(config.value.agentFolders?.[selectedAgent.value]) && config.value.agentFolders[selectedAgent.value].length > 0

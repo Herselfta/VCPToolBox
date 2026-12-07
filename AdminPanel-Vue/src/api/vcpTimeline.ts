@@ -5,14 +5,25 @@ export interface VcpTimelineConfig {
   defaultExpandK: number
   defaultThreshold: number
   model: string
+  modelTimeoutMs: number
   maxContextTokens: number
   maxOutputTokens: number
   maxConcurrentTasks: number
   publicFolderPrefixes: string[]
   ignoreFolders: string[]
+  timelinePrompt: string
   summaryPrompt: string
+  compactPrompt: string
   aliases: Record<string, string[]>
   agentFolders: Record<string, string[]>
+  autoSync?: {
+    enabled: boolean
+    agents: string[]
+    maxConcurrentAgents: number
+    cron: string
+    currentMonthMinIntervalDays: number
+    runOnStartupDelayMs: number
+  }
 }
 
 export interface VcpTimelineStatus {

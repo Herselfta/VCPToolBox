@@ -1,4 +1,4 @@
-// WebSocketServer.js
+﻿// WebSocketServer.js
 const WebSocket = require('ws');
 const url = require('url');
 const fs = require('fs').promises;
@@ -16,6 +16,41 @@ let isDraining = false;
 let shutdownPromise = null;
 
 const WEBSOCKET_HEARTBEAT_INTERVAL_MS = 60 * 1000;
+const MAX_DISTRIBUTED_CALLBACK_BYTES = 256 * 1024;
+const MAX_CONCURRENT_DISTRIBUTED_CALLBACKS = 4;
+const DISTRIBUTED_WRITE_LIMITS = new Map([
+    ['plugin_callback_forward', { bytes: MAX_DISTRIBUTED_CALLBACK_BYTES, perMinute: 60 }],
+    ['music_playlist_update', { bytes: 8 * 1024 * 1024, perMinute: 6 }],
+    ['update_static_placeholders', { bytes: 512 * 1024, perMinute: 30 }]
+]);
+let activeDistributedCallbacks = 0;
+
+function acceptDistributedWrite(server, type, bytes) {
+    const limits = DISTRIBUTED_WRITE_LIMITS.get(type);
+    if (!limits) return true;
+    if (!server || bytes > limits.bytes) return false;
+    const minute = Math.floor(Date.now() / 60000);
+    if (server.writeMinute !== minute) {
+        server.writeMinute = minute;
+        server.writeCounts = new Map();
+    }
+    const count = server.writeCounts.get(type) || 0;
+    if (count >= limits.perMinute) return false;
+    server.writeCounts.set(type, count + 1);
+    return true;
+}
+
+function isBoundedCallbackData(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    let count = 0;
+    function visit(value, depth) {
+        if (++count > 4096 || depth > 16) return false;
+        if (!value || typeof value !== 'object') return true;
+        return Object.values(value).every(child => visit(child, depth + 1));
+    }
+    return visit(data, 0)
+        && Buffer.byteLength(JSON.stringify(data, null, 2)) <= MAX_DISTRIBUTED_CALLBACK_BYTES;
+}
 
 let serverConfig = {
     debugMode: false,
@@ -95,7 +130,7 @@ async function ensureAsyncResultsDir() {
 
 async function handleDistributedPluginCallback(serverId, message) {
     const callbackData = message?.data?.callbackData;
-    if (!callbackData || typeof callbackData !== 'object') {
+    if (!isBoundedCallbackData(callbackData)) {
         writeLog(`Invalid plugin_callback_forward payload from server ${serverId}.`);
         return;
     }
@@ -108,21 +143,24 @@ async function handleDistributedPluginCallback(serverId, message) {
         return;
     }
 
-    if (serverConfig.debugMode) {
-        console.log(`[WebSocketServer] Received distributed callback for plugin: ${pluginName}, taskId: ${taskId}, serverId: ${serverId}`);
-    }
-
     const pluginManifest = pluginManager.getPlugin(pluginName);
-    if (!pluginManifest) return;
+    if (pluginManifest?.isDistributed !== true || pluginManifest.serverId !== serverId
+        || pluginManifest.pluginType !== 'asynchronous'
+        || activeDistributedCallbacks >= MAX_CONCURRENT_DISTRIBUTED_CALLBACKS) return;
+    activeDistributedCallbacks++;
     try {
         const resultFilePath = resultPath(VCP_ASYNC_RESULTS_DIR, pluginName, taskId);
-        await writeJson(VCP_ASYNC_RESULTS_DIR, resultFilePath, callbackData);
+        await writeJson(VCP_ASYNC_RESULTS_DIR, resultFilePath, callbackData, { createOnly: true });
         if (serverConfig.debugMode) {
             console.log(`[WebSocketServer] Saved distributed async result for ${pluginName}-${taskId} to ${resultFilePath}`);
         }
     } catch (fileError) {
-        console.error('[WebSocketServer] Distributed callback rejected:', fileError.code || fileError.name);
+        if (fileError.code !== 'EEXIST') {
+            console.error('[WebSocketServer] Distributed callback rejected:', fileError.code || fileError.name);
+        }
         return;
+    } finally {
+        activeDistributedCallbacks--;
     }
 
     if (pluginManifest.webSocketPush && pluginManifest.webSocketPush.enabled) {
@@ -139,6 +177,8 @@ async function handleDistributedPluginCallback(serverId, message) {
         console.log(`[WebSocketServer] WebSocket push not configured or disabled for distributed callback plugin: ${pluginName}`);
     }
 }
+
+const { BROWSER_NOTIFICATION_PATH, verifyBrowserNotificationTicket } = require('./modules/browserNotificationTicket');
 
 function initialize(httpServer, config) {
     if (!httpServer) {
@@ -160,11 +200,15 @@ function initialize(httpServer, config) {
         console.warn('[WebSocketServer] VCP_Key not set. WebSocket connections will not be authenticated if default path is used.');
     }
 
-    wssInstance = new WebSocket.Server({ noServer: true });
+    const configuredMaxPayloadMB = Number(process.env.WEBSOCKET_MAX_PAYLOAD_MB);
+    const maxPayloadBytes = (Number.isFinite(configuredMaxPayloadMB) && configuredMaxPayloadMB > 0
+        ? configuredMaxPayloadMB
+        : 256) * 1024 * 1024;
+    wssInstance = new WebSocket.Server({ noServer: true, maxPayload: maxPayloadBytes });
 
     upgradeHandler = (request, socket, head) => {
         if (isDraining) {
-            writeLog(`Rejecting WebSocket upgrade during draining: ${request.url}`);
+            writeLog('Rejecting WebSocket upgrade during draining.');
             try {
                 socket.destroy();
             } catch (e) {
@@ -175,6 +219,7 @@ function initialize(httpServer, config) {
 
         const parsedUrl = url.parse(request.url, true);
         const pathname = parsedUrl.pathname;
+        const browserNotification = pathname === BROWSER_NOTIFICATION_PATH;
 
         const vcpLogPathRegex = /^\/VCPlog\/VCP_Key=(.+)$/;
         const vcpInfoPathRegex = /^\/vcpinfo\/VCP_Key=(.+)$/; // 新增：VCPInfo 通道
@@ -194,7 +239,9 @@ function initialize(httpServer, config) {
         let clientType = null;
         let connectionKey = null;
 
-        if (vcpMatch && vcpMatch[1]) {
+        if (browserNotification) {
+            clientType = 'VCPLog';
+        } else if (vcpMatch && vcpMatch[1]) {
             clientType = 'VCPLog';
             connectionKey = vcpMatch[1];
             writeLog(`VCPLog client attempting to connect.`);
@@ -219,12 +266,15 @@ function initialize(httpServer, config) {
             connectionKey = adminPanelMatch[1];
             writeLog(`Admin Panel client attempting to connect.`);
         } else {
-            writeLog(`WebSocket upgrade request for unhandled path: ${pathname}. Ignoring.`);
+            writeLog('WebSocket upgrade request for unhandled path. Ignoring.');
             socket.destroy();
             return;
         }
 
-        if (serverConfig.vcpKey && connectionKey === serverConfig.vcpKey) {
+        const validCredential = browserNotification
+            ? verifyBrowserNotificationTicket(serverConfig.vcpKey, parsedUrl.query.ticket)
+            : serverConfig.vcpKey && connectionKey === serverConfig.vcpKey;
+        if (validCredential) {
             isAuthenticated = true;
         } else {
             writeLog(`${clientType} connection denied. Invalid or missing VCP_Key.`);
@@ -255,7 +305,8 @@ function initialize(httpServer, config) {
                 ws.clientId = clientId;
                 ws.clientType = clientType;
                 ws.clientIp = clientIp || null;
-                ws.deviceName = deviceName;
+                ws.deviceName = browserNotification ? 'AdminPanel-Vue-Notifications' : deviceName;
+                ws.browserNotification = browserNotification;
 
                 if (clientType === 'DistributedServer') {
                     const serverId = `dist-${clientId}`;
@@ -333,6 +384,11 @@ function initialize(httpServer, config) {
     httpServer.on('upgrade', upgradeHandler);
 
     wssInstance.on('connection', (ws, request) => {
+        ws.isAlive = true;
+        ws.on('pong', () => {
+            ws.isAlive = true;
+        });
+
         if (serverConfig.debugMode) {
             console.log(`[WebSocketServer] Client ${ws.clientId} connected.`);
         }
@@ -355,11 +411,27 @@ function initialize(httpServer, config) {
         }
         // 可以根据 ws.clientType 或其他标识符发送不同的欢迎消息
 
-        ws.on('message', (message) => {
+        ws.on('message', (message, isBinary) => {
+            let parsedMessage;
+            if (ws.browserNotification) {
+                // A browser ticket grants approval replies only, not general VCPLog writes.
+                if (!isBinary) {
+                    try { parsedMessage = JSON.parse(message); } catch { /* Rejected below. */ }
+                }
+                const data = parsedMessage?.data;
+                if (parsedMessage?.type !== 'tool_approval_response' ||
+                    typeof data?.requestId !== 'string' || !data.requestId.trim() ||
+                    typeof data.approved !== 'boolean' ||
+                    (data.reason !== undefined && typeof data.reason !== 'string')) {
+                    ws.close(1008, 'Only valid tool approval responses are allowed');
+                    return;
+                }
+            }
+            ws.isAlive = true;
             const messageString = message.toString();
             
             try {
-                const parsedMessage = JSON.parse(message);
+                parsedMessage ??= JSON.parse(message);
                 
                 // ChromeObserver 的消息日志降级到 debugMode
                 if (ws.clientType === 'ChromeObserver' && serverConfig.debugMode) {
@@ -370,7 +442,10 @@ function initialize(httpServer, config) {
                     console.log(`[WebSocketServer] Received message from ${ws.clientId} (${ws.clientType}): ${messageString.substring(0, 300)}...`);
                 }
                 if (ws.clientType === 'DistributedServer') {
-                    module.exports.handleDistributedServerMessage(ws.serverId, parsedMessage);
+                    if (!acceptDistributedWrite(distributedServers.get(ws.serverId), parsedMessage?.type, message.length)) return;
+                    module.exports.handleDistributedServerMessage(ws.serverId, parsedMessage).catch(error => {
+                        console.warn('[WebSocketServer] Distributed message rejected:', error.code || error.name);
+                    });
                 } else if (ws.clientType === 'ChromeObserver') {
                     if (parsedMessage.type === 'heartbeat') {
                         // 收到心跳包，发送确认
@@ -502,8 +577,10 @@ function initialize(httpServer, config) {
 
         ws.on('close', () => {
             if (ws.clientType === 'DistributedServer') {
-                if (pluginManager) {
-                    pluginManager.unregisterAllDistributedTools(ws.serverId);
+                try {
+                    pluginManager?.unregisterAllDistributedTools(ws.serverId);
+                } catch (error) {
+                    console.error(`[WebSocketServer] Failed to unregister distributed tools for ${ws.serverId}:`, error);
                 }
                 rejectPendingToolRequestsForServer(ws.serverId);
                 distributedServers.delete(ws.serverId);
@@ -547,28 +624,49 @@ function initialize(httpServer, config) {
     });
 
     if (serverConfig.heartbeatEnabled) {
+        const { heartbeatIntervalMs } = config ?? {};
+        const intervalMs = typeof heartbeatIntervalMs === 'string' ? Number(heartbeatIntervalMs) : heartbeatIntervalMs;
+        // Node uses a 1 ms delay for values outside the timer's supported range.
+        const effectiveHeartbeatIntervalMs = Number.isInteger(intervalMs) && intervalMs >= 1 && intervalMs <= 2_147_483_647
+            ? intervalMs
+            : WEBSOCKET_HEARTBEAT_INTERVAL_MS;
+
         heartbeatInterval = setInterval(() => {
             if (!wssInstance || isDraining) return;
 
             let pingedClientCount = 0;
+            let terminatedClientCount = 0;
             wssInstance.clients.forEach(client => {
                 if (client.readyState !== WebSocket.OPEN) return;
 
+                if (client.isAlive !== false) {
+                    client.isAlive = false;
+                    try {
+                        client.ping();
+                        pingedClientCount++;
+                        return;
+                    } catch (error) {
+                        console.warn(`[WebSocketServer] Heartbeat ping failed for client ${client.clientId || 'unknown'}: ${error.message}`);
+                    }
+                } else {
+                    writeLog(`Client ${client.clientId || 'unknown'} (${client.clientType || 'unknown'}) missed heartbeat response; terminating stale connection.`);
+                }
+
                 try {
-                    client.ping();
-                    pingedClientCount++;
+                    client.terminate();
+                    terminatedClientCount++;
                 } catch (error) {
-                    console.warn(`[WebSocketServer] Heartbeat ping failed for client ${client.clientId || 'unknown'}: ${error.message}`);
+                    console.warn(`[WebSocketServer] Failed to terminate stale client ${client.clientId || 'unknown'}: ${error.message}`);
                 }
             });
 
-            if (serverConfig.debugMode && pingedClientCount > 0) {
-                console.log(`[WebSocketServer] Sent heartbeat ping to ${pingedClientCount} connected client(s).`);
+            if (serverConfig.debugMode && (pingedClientCount > 0 || terminatedClientCount > 0)) {
+                console.log(`[WebSocketServer] Heartbeat sweep: pinged=${pingedClientCount}, terminated=${terminatedClientCount}.`);
             }
-        }, WEBSOCKET_HEARTBEAT_INTERVAL_MS);
+        }, effectiveHeartbeatIntervalMs);
         heartbeatInterval.unref();
 
-        console.log(`[WebSocketServer] Protocol heartbeat enabled (interval: ${WEBSOCKET_HEARTBEAT_INTERVAL_MS / 1000}s).`);
+        console.log(`[WebSocketServer] Protocol heartbeat enabled (interval: ${effectiveHeartbeatIntervalMs / 1000}s).`);
     }
 
     if (serverConfig.debugMode) {
@@ -723,7 +821,7 @@ async function handleDistributedServerMessage(serverId, message) {
         console.error('[WebSocketServer] PluginManager not set, cannot handle distributed server message.');
         return;
     }
-    writeLog(`Received message from Distributed Server ${serverId}: ${JSON.stringify(message).substring(0, 200)}...`);
+    if (!message || typeof message.type !== 'string') return;
     switch (message.type) {
         case 'register_tools':
             const serverEntry = distributedServers.get(serverId);
@@ -783,9 +881,17 @@ async function handleDistributedServerMessage(serverId, message) {
         case 'music_playlist_update':
             try {
                 const serverInfo = distributedServers.get(serverId);
+                const payload = message.data;
+                if (!serverInfo || !payload || typeof payload !== 'object' || Array.isArray(payload)) break;
+                const shortText = (value, max) => typeof value === 'string'
+                    && Buffer.byteLength(value) <= max && !/[\x00-\x1f\x7f]/.test(value) ? value : '';
                 const data = {
-                    ...(message.data || {}),
-                    serverName: message.data?.serverName || serverInfo?.serverName || serverId
+                    serverName: shortText(payload.serverName, 128) || shortText(serverInfo.serverName, 128) || serverId,
+                    tracks: payload.tracks,
+                    exists: payload.exists === true,
+                    playlistPath: shortText(payload.playlistPath, 1024),
+                    updatedAt: shortText(payload.updatedAt, 64) || null,
+                    error: payload.error ? 'remote_playlist_error' : null
                 };
 
                 if (!serverConfig.distributedMusicPlaylistSyncEnabled) {
@@ -907,7 +1013,7 @@ function rejectPendingToolRequestsForServer(serverId) {
 async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeout) {
     // 优先从插件 manifest 获取超时设置
     const plugin = pluginManager.getPlugin(toolName);
-    const defaultTimeout = plugin?.communication?.timeout || 60000;
+    const defaultTimeout = plugin?.communication?.timeout || 180000;
     const effectiveTimeout = timeout ?? defaultTimeout;
 
     let targetServerId = serverIdOrName;
@@ -967,13 +1073,88 @@ async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeou
     });
 }
 
+function normalizeIpForLookup(ip) {
+    if (typeof ip !== 'string') return ip;
+    const trimmed = ip.trim();
+    const v4 = trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+    return v4 === '::1' ? '127.0.0.1' : v4;
+}
+
+// 按节点 report_ip 自报的 publicIP / localIPs 查找所有当前处于 OPEN 状态的节点 serverId（最新连接排最前）
+function findServersByReportedIp(ip) {
+    const normalizedIp = normalizeIpForLookup(ip);
+    if (!normalizedIp) return [];
+    const list = [];
+    for (const [serverId, ipInfo] of distributedServerIPs.entries()) {
+        const serverEntry = distributedServers.get(serverId);
+        if (!serverEntry || !serverEntry.ws || serverEntry.ws.readyState !== WebSocket.OPEN) {
+            continue;
+        }
+        const publicMatched = ipInfo.publicIP && (
+            ipInfo.publicIP === ip ||
+            normalizeIpForLookup(ipInfo.publicIP) === normalizedIp
+        );
+        const localMatched = Array.isArray(ipInfo.localIPs) && ipInfo.localIPs.some(
+            candidate => candidate === ip || normalizeIpForLookup(candidate) === normalizedIp
+        );
+        if (publicMatched || localMatched) {
+            list.push(serverId);
+        }
+    }
+    return list.reverse();
+}
+
+function hasDuplicateOpenServerName(targetName) {
+    if (!targetName) return false;
+    let count = 0;
+    for (const [, info] of distributedServers.entries()) {
+        if (info.ws && info.ws.readyState === WebSocket.OPEN && info.serverName === targetName) {
+            count++;
+            if (count > 1) return true;
+        }
+    }
+    return false;
+}
+
 function findServerByIp(ip) {
-   for (const [serverId, ipInfo] of distributedServerIPs.entries()) {
-       if (ipInfo.publicIP === ip || (ipInfo.localIPs && ipInfo.localIPs.includes(ip))) {
-           return ipInfo.serverName || serverId;
-       }
-   }
-   return null;
+    const byReported = findServersByReportedIp(ip);
+    if (byReported.length === 1) {
+        const matchedServerId = byReported[0];
+        const ipInfo = distributedServerIPs.get(matchedServerId) || {};
+        const candidateName = ipInfo.serverName || distributedServers.get(matchedServerId)?.serverName;
+        // 若存在多台在线客户端共用同一默认 serverName，返回唯一 serverId 以防 executeDistributedTool 按名错打到第一台节点
+        if (candidateName && !hasDuplicateOpenServerName(candidateName)) {
+            return candidateName;
+        }
+        return matchedServerId;
+    }
+    if (byReported.length > 1) {
+        return null;
+    }
+    // 经 FRP/SSH 隧道或本地反代接入时请求来源为 127.0.0.1 等地址（reportIPAddress 跳过 internal）；
+    // 退一步比对节点 WebSocket 连接来源 IP，在唯一在线节点匹配时直接采用，使跨设备任意文件操作畅通无阻。
+    const byConnection = findServersByConnectionIp(ip);
+    if (byConnection.length === 1) {
+        return byConnection[0];
+    }
+    return null;
+}
+
+// 按节点 WebSocket 连接的真实来源 IP 找已连接的节点（最近连接排最前，减少重连半开旧连接带来的超时等待）
+function findServersByConnectionIp(ip) {
+    const normalizedIp = normalizeIpForLookup(ip);
+    if (!normalizedIp) return [];
+    const list = [];
+    for (const [serverId, info] of distributedServers.entries()) {
+        if (
+            info.ws &&
+            info.ws.readyState === WebSocket.OPEN &&
+            normalizeIpForLookup(info.ws.clientIp) === normalizedIp
+        ) {
+            list.push(serverId);
+        }
+    }
+    return list.reverse();
 }
 
 function getDistributedServerSnapshot() {
@@ -1060,6 +1241,8 @@ module.exports = {
     executeDistributedTool,
     handleDistributedServerMessage,
     findServerByIp,
+    findServersByReportedIp,
+    findServersByConnectionIp,
     getDistributedServerSnapshot,
     formatDistributedServerListForPrompt,
     shutdown,

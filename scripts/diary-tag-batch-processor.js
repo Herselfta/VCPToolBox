@@ -13,22 +13,33 @@
  *   node diary-tag-batch-processor.js [目标文件夹路径]
  * 
  * 配置：
- *   通过根目录的 config.env 文件配置API密钥和模型参数
+ *   在 VCP 仓库中读取根目录的 config.env；独立部署时读取脚本同目录的 config.env。
  */
 
 const fs = require('fs').promises;
 const path = require('path');
 const { existsSync } = require('fs');
 
-// 加载环境变量（独立应用配置）
-require('dotenv').config({ path: path.join(__dirname, 'config.env') });
+// 用仓库里的工具包模板识别源码布局，不根据配置文件是否存在切换来源。
+const vcpRoot = path.resolve(__dirname, '..');
+const inVcpRepo = path.basename(__dirname) === 'scripts'
+    && existsSync(path.join(vcpRoot, 'diary-tag-processor-package.json'));
+const configPath = path.join(inVcpRepo ? vcpRoot : __dirname, 'config.env');
+let upstream;
+if (inVcpRepo) {
+    const trust = require('../modules/trustRuntime');
+    trust.loadTrustForMaintenance(vcpRoot);
+    upstream = trust.upstream();
+} else {
+    require('dotenv').config({ path: configPath });
+    upstream = { apiKey: process.env.API_Key, apiUrl: process.env.API_URL };
+}
 
 // --- 配置 ---
 const TAG_MODEL = process.env.TagModel || 'gemini-2.5-flash-preview-09-2025-thinking';
 const TAG_MODEL_MAX_TOKENS = parseInt(process.env.TagModelMaxTokens || '40000', 10);
 const TAG_MODEL_PROMPT_FILE = process.env.TagModelPrompt || 'TagMaster.txt';
-const API_KEY = process.env.API_Key;
-const API_URL = process.env.API_URL;
+const { apiKey: API_KEY, apiUrl: API_URL } = upstream;
 
 // 统计数据
 const stats = {
@@ -400,8 +411,7 @@ async function main() {
     
     // 检查API配置
     if (!API_KEY || !API_URL) {
-        error('API configuration missing in config.env!');
-        error('请在根目录的 config.env 中配置 API_Key 和 API_URL');
+        error(`缺少 API 配置：请在 ${configPath} 中配置 API_Key 和 API_URL，或通过环境变量提供。`);
         process.exit(1);
     }
     

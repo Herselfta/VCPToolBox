@@ -146,6 +146,7 @@ dist
 # 所有插件的实际 config.env（保留 .example）
 config.env
 config.env.local
+/VCPSafe/
 **/config.env
 !**/config.env.example
 
@@ -176,6 +177,8 @@ dailynote/*
 !dailynote/VCP桌面知识/**
 !dailynote/VCP开发/
 !dailynote/VCP开发/**
+!dailynote/希夷星池簇/
+!dailynote/希夷星池簇/**
 ip_blacklist.json
 /VectorStore
 /VectorStoreTDB/
@@ -224,6 +227,14 @@ Plugin/ChromeBridge/ChromeScripts
 Plugin/ChromeBridge/managed-extension-stage
 Plugin/ChromeBridge/managed-profile
 Plugin/VCPTimeLine/config.json
+Plugin/DoubaoGen/.doubao_api_cache.json
+Plugin/SunoMusicGen/.suno_api_cache.json
+Plugin/JapaneseHelper/online_cache.json
+Plugin/JapaneseHelper/provider_circuit.json
+Plugin/ProjectAnalyst/file_cache/
+Plugin/Randomness/data/active_decks.json
+Plugin/SkillBridge/**/bin/
+Plugin/SkillBridge/**/obj/
 
 # Agent 插件执行态
 Plugin/AgentAssistant/agent_scores.json
@@ -338,3 +349,6 @@ Plugin/VCPBridgeServer/bridge-config.json
 /.vcp-native-archive/
 # Local SoVITS voice catalog (copied from VChat, not source)
 Plugin/MimoDubbing/presets.json
+
+# MemoryThread persisted requests and raw chunks
+/MemoryThreadArchive/

@@ -11,9 +11,14 @@ const express = require('express'); // For plugin API routing
 const chokidar = require('chokidar');
 const { getAuthCode } = require('./modules/captchaDecoder'); // 导入统一的解码函数
 const ToolApprovalManager = require('./modules/toolApprovalManager');
+const jevToolReview = require('./modules/jevToolReview');
 const { hasFoldMarkers, buildDynamicFoldObject } = require('./modules/foldProtocol');
 const { sanitizeToolResult } = require('./modules/toolResultPrivacyGuard');
 const toolCallRecordStore = require('./modules/toolCallRecordStore');
+const { referencesVault } = require('./modules/protectedToolArgs');
+const trust = require('./modules/trustRuntime');
+const { issueCallbackToken } = require('./modules/pluginCallbackCredential');
+const CORE_API_CONFIG_CONSUMERS = new Set(['AgentAssistant', 'AgentDream', 'CapturePreprocessor', 'OneRing', 'VCPBridgeServer', 'VCPTimeLine']);
 const { ToolLifecycleVcpInfo } = require('./modules/toolLifecycleVcpInfo');
 const {
     createDefaultDependencyBridgeRegistry,
@@ -168,6 +173,13 @@ class PluginManager extends EventEmitter {
 
     _sanitizeToolResultForAi(result) {
         try {
+            if (trust.containsVaultMarker(result)) {
+                return { status: 'error', plugin_execution_error: 'Tool output blocked: protected credential material.' };
+            }
+        } catch {
+            return { status: 'error', plugin_execution_error: 'Tool output blocked: protection check failed.' };
+        }
+        try {
             const privacyConfig = this.toolApprovalManager?.getPrivacyProtectionConfig
                 ? this.toolApprovalManager.getPrivacyProtectionConfig()
                 : { enabled: false };
@@ -219,6 +231,36 @@ class PluginManager extends EventEmitter {
         if (this.debugMode) console.log(`[PluginManager] Project base path set to: ${this.projectBasePath}`);
     }
 
+    _resolvePluginEnvRawValue(key, pluginSpecificEnv, globalEnv) {
+        const hasPluginKey = Object.prototype.hasOwnProperty.call(pluginSpecificEnv, key);
+        const hasGlobalKey = Object.prototype.hasOwnProperty.call(globalEnv, key);
+
+        if (hasPluginKey) {
+            const pluginVal = pluginSpecificEnv[key];
+            if (pluginVal !== undefined && pluginVal !== null && String(pluginVal).trim() !== '') {
+                return { found: true, value: pluginVal };
+            }
+            // 插件级配置项为空白值（例如管理面板保存或示例文件残留的 KEY='' / KEY=）：
+            // 若全局环境存在非空同名共享配置（如 USE_PUBLIC_URL、HTTP_PROXY、DebugMode 等），
+            // 回退至全局配置，避免空字符串静默屏蔽全局值；
+            // 若全局环境无该键（普通插件私有键，如 SAFETY_BYPASS_TEXT=''），
+            // 保留插件显式置空值，兼容显式置空以关闭插件源码内置默认值的语义。
+            if (hasGlobalKey) {
+                const globalVal = globalEnv[key];
+                if (globalVal !== undefined && globalVal !== null && String(globalVal).trim() !== '') {
+                    return { found: true, value: globalVal };
+                }
+            }
+            return { found: true, value: pluginVal };
+        }
+
+        if (hasGlobalKey) {
+            return { found: true, value: globalEnv[key] };
+        }
+
+        return { found: false, value: undefined };
+    }
+
     _getPluginConfig(pluginManifest) {
         const config = {};
         const globalEnv = process.env;
@@ -231,15 +273,11 @@ class PluginManager extends EventEmitter {
                 const expectedType = (typeof schemaEntry === 'object' && schemaEntry !== null)
                     ? schemaEntry.type
                     : schemaEntry;
-                let rawValue;
-
-                if (pluginSpecificEnv.hasOwnProperty(key)) {
-                    rawValue = pluginSpecificEnv[key];
-                } else if (globalEnv.hasOwnProperty(key)) {
-                    rawValue = globalEnv[key];
-                } else {
+                const resolved = this._resolvePluginEnvRawValue(key, pluginSpecificEnv, globalEnv);
+                if (!resolved.found) {
                     continue;
                 }
+                const rawValue = resolved.value;
 
                 let value = rawValue;
                 if (expectedType === 'integer') {
@@ -249,17 +287,16 @@ class PluginManager extends EventEmitter {
                         value = undefined;
                     }
                 } else if (expectedType === 'boolean') {
-                    value = String(value).toLowerCase() === 'true';
+                    value = String(value).trim().toLowerCase() === 'true';
                 }
                 config[key] = value;
             }
         }
 
-        if (pluginSpecificEnv.hasOwnProperty('DebugMode')) {
-            config.DebugMode = String(pluginSpecificEnv.DebugMode).toLowerCase() === 'true';
-        } else if (globalEnv.hasOwnProperty('DebugMode')) {
-            config.DebugMode = String(globalEnv.DebugMode).toLowerCase() === 'true';
-        } else if (!config.hasOwnProperty('DebugMode')) {
+        const resolvedDebugMode = this._resolvePluginEnvRawValue('DebugMode', pluginSpecificEnv, globalEnv);
+        if (resolvedDebugMode.found) {
+            config.DebugMode = String(resolvedDebugMode.value).trim().toLowerCase() === 'true';
+        } else if (!Object.prototype.hasOwnProperty.call(config, 'DebugMode')) {
             config.DebugMode = false;
         }
         return config;
@@ -1024,7 +1061,7 @@ class PluginManager extends EventEmitter {
                 try {
                     const initialConfig = this._getPluginConfig(manifest);
                     initialConfig.PORT = process.env.PORT;
-                    initialConfig.Key = process.env.Key;
+                    if (CORE_API_CONFIG_CONSUMERS.has(pluginName)) initialConfig.Key = trust.apiKey();
                     initialConfig.PROJECT_BASE_PATH = this.projectBasePath;
 
                     const dependencies = await this.dependencyBridgeRegistry.buildDependencies(
@@ -1333,6 +1370,9 @@ class PluginManager extends EventEmitter {
     }
 
     async processToolCall(toolName, toolArgs, requestIp = null, sourceNode = null, executionOptions = {}) {
+        if (referencesVault(toolArgs) || trust.shellInputReferencesVaultDirectory(toolName, toolArgs)) {
+            throw new Error('Tool arguments reference a protected resource.');
+        }
         const shouldManageToolCallRecord = !executionOptions?.toolCallRecordHandle;
         const managedToolCallRecord = shouldManageToolCallRecord
             ? toolCallRecordStore.beginRecord({ toolName, args: toolArgs || {}, requestIp, sourceNode })
@@ -1372,10 +1412,17 @@ class PluginManager extends EventEmitter {
         }
         // --- 透明化处理结束 ---
 
+        // JEV 升级请求不经过人工规则或白名单豁免，且只发一次人工审核通知。
+        const jevReview = await jevToolReview.review(toolName, pluginSpecificArgs, {
+            origin: plugin.isDistributed ? 'distributed' : 'local',
+            ...(!plugin.isDistributed ? { platform: process.platform, workingDirectory: plugin.basePath } : {})
+        });
+
         // 审核留言属于回执元信息，不得混入插件执行参数。
         let approvalFeedback = '';
-        // --- 人工审核逻辑 (新增) ---
-        const approvalDecision = this.toolApprovalManager.getApprovalDecision(toolName, pluginSpecificArgs);
+        const approvalDecision = jevReview
+            ? { requiresApproval: true, notifyAiOnReject: true }
+            : this.toolApprovalManager.getApprovalDecision(toolName, pluginSpecificArgs);
         if (approvalDecision.requiresApproval) {
             const requestId = `approve-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
             if (this.debugMode) {
@@ -1404,14 +1451,16 @@ class PluginManager extends EventEmitter {
             // 发送审核请求到管理面板
             if (this.webSocketServer) {
                 const approvalTtlMs = this.toolApprovalManager.getTimeoutMs();
-                const changePreview = buildToolChangePreview(pluginSpecificArgs);
+                const approvalArgs = jevReview ? jevToolReview.approvalArgs(pluginSpecificArgs) : pluginSpecificArgs;
+                const changePreview = buildToolChangePreview(approvalArgs);
                 const approvalRequest = {
                     type: 'tool_approval_request',
                     data: {
                         requestId,
                         toolName,
-                        maid: maidNameFromArgs,
-                        args: pluginSpecificArgs,
+                        maid: jevReview ? approvalArgs.maid || null : maidNameFromArgs,
+                        args: approvalArgs,
+                        ...(jevReview ? { jevReview } : {}),
                         // 提供稳定的文件变更预览协议，前端无需了解各插件的新旧参数别名。
                         ...(changePreview ? { changePreview } : {}),
                         timestamp: getFormattedLocalTimestamp(),
@@ -1531,7 +1580,7 @@ class PluginManager extends EventEmitter {
                             : { original_plugin_output: originalShortCircuitResult }),
                         __vcpApprovalFeedback: approvalFeedback
                     })
-                    : originalShortCircuitResult;
+                    : this._sanitizeToolResultForAi(originalShortCircuitResult);
                 this.toolLifecycleVcpInfo.emit(lifecycleContext, 'success', {
                     result: shortCircuitResult
                 });
@@ -1617,6 +1666,13 @@ class PluginManager extends EventEmitter {
             return sanitizedResult;
 
         } catch (e) {
+            try {
+                if (trust.containsVaultMarker(e)) {
+                    e = new Error('Tool output blocked: protected credential material.');
+                }
+            } catch {
+                e = new Error('Tool output blocked: protection check failed.');
+            }
             this.toolLifecycleVcpInfo.emit(lifecycleContext, 'error', { error: e });
             console.error(`[PluginManager processToolCall] Error during execution for plugin ${toolName}:`, e.message);
             let errorObject;
@@ -1650,6 +1706,9 @@ class PluginManager extends EventEmitter {
     }
 
     async executePlugin(pluginName, inputData, requestIp = null, executionOptions = {}) {
+        if (trust.shellInputReferencesVaultDirectory(pluginName, inputData)) {
+            throw new Error('Tool arguments reference a protected resource.');
+        }
         const plugin = this.plugins.get(pluginName);
         if (!plugin) {
             // This case should ideally be caught by processToolCall before calling executePlugin
@@ -1733,15 +1792,16 @@ class PluginManager extends EventEmitter {
             console.log(`[PluginManager] 跳过向非白名单插件 ${pluginName} 注入 LOG_MONITOR_SOCK`);
         }
 
-        // Pass CALLBACK_BASE_URL and PLUGIN_NAME to asynchronous plugins
-        if (plugin.pluginType === 'asynchronous') {
+        const callbackToken = issueCallbackToken(pluginName);
+        if (plugin.pluginType === 'asynchronous' || callbackToken) {
             const callbackBaseUrl = pluginConfig.CALLBACK_BASE_URL || process.env.CALLBACK_BASE_URL; // Prefer plugin-specific, then global
             if (callbackBaseUrl) {
                 additionalEnv.CALLBACK_BASE_URL = callbackBaseUrl;
             } else {
                 if (this.debugMode) console.warn(`[PluginManager executePlugin] CALLBACK_BASE_URL not configured for asynchronous plugin ${pluginName}. Callback functionality might be impaired.`);
             }
-            additionalEnv.PLUGIN_NAME_FOR_CALLBACK = pluginName; // Pass the plugin's name
+            additionalEnv.PLUGIN_NAME_FOR_CALLBACK = pluginName;
+            if (callbackToken) additionalEnv.VCP_PLUGIN_CALLBACK_TOKEN = callbackToken;
         }
 
         // Force Python stdio encoding to UTF-8
@@ -1749,7 +1809,7 @@ class PluginManager extends EventEmitter {
         const finalEnv = { ...envForProcess, ...additionalEnv };
 
         if (this.debugMode && plugin.pluginType === 'asynchronous') {
-            console.log(`[PluginManager executePlugin] Final ENV for async plugin ${pluginName}:`, JSON.stringify(finalEnv, null, 2).substring(0, 500) + "...");
+            console.log(`[PluginManager executePlugin] Prepared environment for async plugin ${pluginName}.`);
         }
 
         return new Promise((resolve, reject) => {
@@ -1766,11 +1826,68 @@ class PluginManager extends EventEmitter {
             });
 
 
-            let outputBuffer = ''; // Buffer to accumulate data chunks
+            const outputChunks = []; // 收集 stdout 分块，避免同步插件大输出时反复触发 ConsString 扁平化与正则回溯
             let errorOutput = '';
             let processExited = false;
             let initialResponseSent = false; // Flag for async plugins
             const isAsyncPlugin = plugin.pluginType === 'asynchronous';
+
+            // 线性 O(N) 括号深度平衡扫描器：支持嵌套对象、格式化换行与前置杂音日志，零正则回溯
+            const extractFirstStatusJsonObject = (text) => {
+                if (!text || typeof text !== 'string') return null;
+                const len = text.length;
+                let searchFrom = 0;
+                while (searchFrom < len) {
+                    const startIdx = text.indexOf('{', searchFrom);
+                    if (startIdx === -1) return null;
+                    let depth = 0;
+                    let inString = false;
+                    let escape = false;
+                    let endIdx = -1;
+                    for (let i = startIdx; i < len; i++) {
+                        const ch = text.charCodeAt(i);
+                        if (inString) {
+                            if (escape) {
+                                escape = false;
+                            } else if (ch === 92) { // '\\'
+                                escape = true;
+                            } else if (ch === 34) { // '"'
+                                inString = false;
+                            }
+                            continue;
+                        }
+                        if (ch === 34) { // '"'
+                            inString = true;
+                        } else if (ch === 123) { // '{'
+                            depth++;
+                        } else if (ch === 125) { // '}'
+                            depth--;
+                            if (depth === 0) {
+                                endIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (endIdx === -1) {
+                        // 当前顶层 '{' 尚未闭合，等待后续 chunk 或尝试下一个 '{'（防止前置日志含孤立 '{'）
+                        const nextBrace = text.indexOf('{', startIdx + 1);
+                        if (nextBrace === -1) return null;
+                        searchFrom = startIdx + 1;
+                        continue;
+                    }
+                    const candidate = text.slice(startIdx, endIdx + 1);
+                    try {
+                        const parsed = JSON.parse(candidate);
+                        if (parsed && typeof parsed === 'object' && (parsed.status === 'success' || parsed.status === 'error')) {
+                            return parsed;
+                        }
+                    } catch {
+                        // 非合法 JSON，继续从下一个 '{' 扫描
+                    }
+                    searchFrom = startIdx + 1;
+                }
+                return null;
+            };
             const isArcheryNoReply = isAsyncPlugin && executionOptions?.archeryNoReply === true;
             const noReplyGraceMs = Number.isFinite(Number(executionOptions?.archeryNoReplyGraceMs))
                 ? Math.max(0, Number(executionOptions.archeryNoReplyGraceMs))
@@ -1825,47 +1942,33 @@ class PluginManager extends EventEmitter {
             pluginProcess.stdout.on('data', (data) => {
                 if (processExited || (isAsyncPlugin && initialResponseSent)) {
                     // If async and initial response sent, or process exited, ignore further stdout for this Promise.
-                    // The plugin's background task might still log to its own stdout, but we don't collect it here.
                     if (this.debugMode && isAsyncPlugin && initialResponseSent) console.log(`[PluginManager executePlugin Internal] Async plugin ${pluginName} (initial response sent) produced more stdout: ${data.substring(0, 100)}...`);
                     return;
                 }
-                outputBuffer += data;
-                try {
-                    // Try to parse a complete JSON object from the buffer.
-                    // This is a simple check; for robust streaming JSON, a more complex parser is needed.
-                    // We assume the first complete JSON is the one we want for async initial response.
-                    const potentialJsonMatch = outputBuffer.match(/(\{[\s\S]*?\})(?:\s|$)/);
-                    if (potentialJsonMatch && potentialJsonMatch[1]) {
-                        const jsonString = potentialJsonMatch[1];
-                        const parsedOutput = JSON.parse(jsonString);
+                outputChunks.push(data);
 
-                        if (parsedOutput && (parsedOutput.status === "success" || parsedOutput.status === "error")) {
-                            if (isAsyncPlugin) {
-                                if (!initialResponseSent) {
-                                    if (noReplyTimerId) clearTimeout(noReplyTimerId);
-                                    if (isArcheryNoReply && parsedOutput.status === "success") {
-                                        resolveArcheryNoReplySilent('initial_success_json');
-                                        return;
-                                    }
-                                    if (this.debugMode) console.log(`[PluginManager executePlugin Internal] Async plugin "${pluginName}" sent initial JSON response. Resolving promise.`);
-                                    initialResponseSent = true;
-                                    // For async, we resolve with the first valid JSON and let the process continue if it has non-daemon threads.
-                                    // We don't clear the main timeout here for async, as the process might still need to be killed if it misbehaves badly later.
-                                    // However, the primary purpose of this promise is fulfilled.
-                                    resolve(parsedOutput);
-                                    // We don't return or clear outputBuffer here, as more data might be part of a *synchronous* plugin's single large JSON output.
-                                }
-                            } else { // Synchronous plugin
-                                // For sync plugins, we wait for 'exit' to ensure all output is collected.
-                                // This block within 'data' event is more for validating if the output *looks* like our expected JSON.
-                                // The actual resolve for sync plugins happens in 'exit'.
-                                if (this.debugMode) console.log(`[PluginManager executePlugin Internal] Sync plugin "${pluginName}" current output buffer contains a potential JSON.`);
-                            }
-                        }
+                // 同步插件固定在 exit 事件一次性拼接并解析，绝不在每个 64KB chunk 上重复扫描几十 MB 缓冲区
+                if (!isAsyncPlugin) {
+                    return;
+                }
+
+                // 异步插件首包探测：只有当新到达的分块包含 '}' 时才可能刚闭合一个顶层 JSON 对象
+                if (!data.includes('}')) {
+                    return;
+                }
+
+                const currentAsyncBuffer = outputChunks.join('');
+                const parsedOutput = extractFirstStatusJsonObject(currentAsyncBuffer);
+                if (parsedOutput && !initialResponseSent) {
+                    if (noReplyTimerId) clearTimeout(noReplyTimerId);
+                    outputChunks.length = 0; // 首包已提取，释放缓冲区防止后台长耗时任务 stdout 累积占内存
+                    if (isArcheryNoReply && parsedOutput.status === "success") {
+                        resolveArcheryNoReplySilent('initial_success_json');
+                        return;
                     }
-                } catch (e) {
-                    // Incomplete JSON or invalid JSON, wait for more data or 'exit' event.
-                    if (this.debugMode && outputBuffer.length > 2) console.log(`[PluginManager executePlugin Internal] Plugin "${pluginName}" stdout buffer not yet a complete JSON or invalid. Buffer: ${outputBuffer.substring(0, 100)}...`);
+                    if (this.debugMode) console.log(`[PluginManager executePlugin Internal] Async plugin "${pluginName}" sent initial JSON response. Resolving promise.`);
+                    initialResponseSent = true;
+                    resolve(parsedOutput);
                 }
             });
 
@@ -1903,8 +2006,17 @@ class PluginManager extends EventEmitter {
                     return;
                 }
 
+                const finalStdout = outputChunks.join('').trim();
+                outputChunks.length = 0;
                 try {
-                    const parsedOutput = JSON.parse(outputBuffer.trim()); // Use accumulated outputBuffer
+                    let parsedOutput = null;
+                    try {
+                        parsedOutput = JSON.parse(finalStdout);
+                    } catch (directParseErr) {
+                        // 若 stdout 前后混有非 JSON 调试行，回退至线性括号平衡提取器捞取完整状态 JSON
+                        parsedOutput = extractFirstStatusJsonObject(finalStdout);
+                        if (!parsedOutput) throw directParseErr;
+                    }
                     if (parsedOutput && (parsedOutput.status === "success" || parsedOutput.status === "error")) {
                         if (code !== 0 && parsedOutput.status === "success" && this.debugMode) {
                             console.warn(`[PluginManager executePlugin Internal] Plugin "${pluginName}" exited with code ${code} but reported success in JSON. Trusting JSON.`);
@@ -1918,9 +2030,9 @@ class PluginManager extends EventEmitter {
                         else if (this.debugMode) console.log(`[PluginManager executePlugin Internal] Plugin ${pluginName} exited, initial async response already sent.`);
                         return;
                     }
-                    if (this.debugMode) console.warn(`[PluginManager executePlugin Internal] Plugin "${pluginName}" final stdout was not in the expected JSON format: ${outputBuffer.trim().substring(0, 100)}`);
+                    if (this.debugMode) console.warn(`[PluginManager executePlugin Internal] Plugin "${pluginName}" final stdout was not in the expected JSON format: ${finalStdout.substring(0, 100)}`);
                 } catch (e) {
-                    if (this.debugMode) console.warn(`[PluginManager executePlugin Internal] Failed to parse final stdout JSON from plugin "${pluginName}". Error: ${e.message}. Stdout: ${outputBuffer.trim().substring(0, 100)}`);
+                    if (this.debugMode) console.warn(`[PluginManager executePlugin Internal] Failed to parse final stdout JSON from plugin "${pluginName}". Error: ${e.message}. Stdout: ${finalStdout.substring(0, 100)}`);
                 }
 
                 if (!initialResponseSent) { // Only reject if no response has been sent yet
@@ -1942,12 +2054,12 @@ class PluginManager extends EventEmitter {
                         });
                     } else if (code !== 0) {
                         let detailedError = `Plugin "${pluginName}" exited with code ${code}.`;
-                        if (outputBuffer.trim()) detailedError += ` Stdout: ${outputBuffer.trim().substring(0, 200)}`;
+                        if (finalStdout) detailedError += ` Stdout: ${finalStdout.substring(0, 200)}`;
                         if (errorOutput.trim()) detailedError += ` Stderr: ${errorOutput.trim().substring(0, 200)}`;
                         reject(new Error(detailedError));
                     } else {
                         // Exit code 0, but no valid initial JSON response was sent/parsed.
-                        reject(new Error(`Plugin "${pluginName}" exited successfully but did not provide a valid initial JSON response. Stdout: ${outputBuffer.trim().substring(0, 200)}`));
+                        reject(new Error(`Plugin "${pluginName}" exited successfully but did not provide a valid initial JSON response. Stdout: ${finalStdout.substring(0, 200)}`));
                     }
                 }
             });
@@ -2083,20 +2195,28 @@ class PluginManager extends EventEmitter {
                 if (this.debugMode) console.warn(`[PluginManager] Invalid manifest from ${serverId} for tool '${toolManifest.name}'. Skipping.`);
                 continue;
             }
-            if (this.plugins.has(toolManifest.name)) {
-                if (this.debugMode) console.warn(`[PluginManager] Distributed tool '${toolManifest.name}' from ${serverId} conflicts with an existing tool. Skipping.`);
+            const existing = this.plugins.get(toolManifest.name);
+            if (existing && existing.isDistributed !== true) {
+                if (this.debugMode) console.warn(`[PluginManager] Distributed tool '${toolManifest.name}' from ${serverId} conflicts with an existing local tool. Skipping.`);
                 continue;
             }
+            if (existing && existing.serverId !== serverId) {
+                console.log(`[PluginManager] Reassigning distributed tool '${toolManifest.name}' from ${existing.serverId} to ${serverId}.`);
+            }
 
-            // 标记为分布式插件并存储其来源服务器ID
-            toolManifest.isDistributed = true;
-            toolManifest.serverId = serverId;
+            // 标记为分布式插件并存储其来源服务器ID（浅拷贝避免污染原对象）
+            const normalizedManifest = { ...toolManifest };
+            normalizedManifest.isDistributed = true;
+            normalizedManifest.serverId = serverId;
 
-            // 在显示名称前加上[云端]前缀
-            toolManifest.displayName = `[云端] ${toolManifest.displayName || toolManifest.name}`;
+            // 在显示名称前加上[云端]前缀（避免重连或重复注册时叠加前缀）
+            const rawDisplayName = String(normalizedManifest.displayName || normalizedManifest.name);
+            normalizedManifest.displayName = rawDisplayName.startsWith('[云端] ')
+                ? rawDisplayName
+                : `[云端] ${rawDisplayName}`;
 
-            this.plugins.set(toolManifest.name, toolManifest);
-            console.log(`[PluginManager] Registered distributed tool: ${toolManifest.displayName} (${toolManifest.name}) from ${serverId}`);
+            this.plugins.set(normalizedManifest.name, normalizedManifest);
+            console.log(`[PluginManager] Registered distributed tool: ${normalizedManifest.displayName} (${normalizedManifest.name}) from ${serverId}`);
         }
         // 注册后重建描述，以包含新插件
         this.buildVCPDescription();
@@ -2140,11 +2260,37 @@ class PluginManager extends EventEmitter {
 
     // 新增：更新分布式静态占位符
     updateDistributedStaticPlaceholders(serverId, serverName, placeholders) {
-        if (this.debugMode) {
-            console.log(`[PluginManager] Updating static placeholders from distributed server ${serverName} (${serverId})`);
+        if (!placeholders || typeof placeholders !== 'object' || Array.isArray(placeholders)) return false;
+        const updates = Object.entries(placeholders);
+        if (updates.length > 64) return false;
+
+        const owned = new Set();
+        let distributedCount = 0;
+        for (const [key, entry] of this.staticPlaceholderValues) {
+            if (entry?.serverId && entry.serverId !== 'local') distributedCount++;
+            if (entry?.serverId === serverId) owned.add(key);
         }
 
-        for (const [placeholder, value] of Object.entries(placeholders)) {
+        const staged = new Map();
+        for (const [key, value] of updates) {
+            const placeholder = key.match(/^(?:\{\{([A-Za-z0-9_.-]{1,96})\}\}|([A-Za-z0-9_.-]{1,96}))$/)?.slice(1).find(Boolean);
+            if (!placeholder || staged.has(placeholder)) return false;
+            const aliases = [placeholder, `{{${placeholder}}}`];
+            if (aliases.some(alias => this.staticPlaceholderValues.has(alias)
+                && this.staticPlaceholderValues.get(alias)?.serverId !== serverId)) return false;
+
+            let nodes = 0;
+            const bounded = (item, depth = 0) => {
+                if (++nodes > 1024 || depth > 12) return false;
+                if (item === null || typeof item === 'boolean'
+                    || (typeof item === 'number' && Number.isFinite(item))) return true;
+                if (typeof item === 'string') return Buffer.byteLength(item) <= 16 * 1024;
+                return item && typeof item === 'object' && Object.entries(item).every(([name, child]) =>
+                    Buffer.byteLength(name) <= 128 && bounded(child, depth + 1));
+            };
+            if (typeof value !== 'string'
+                && (!value || typeof value !== 'object' || Array.isArray(value) || value.vcp_dynamic_fold !== true)) return false;
+            if (!bounded(value) || Buffer.byteLength(JSON.stringify(value)) > 16 * 1024) return false;
             // 兼容 JSON 折叠对象与共享文本折叠协议
             let parsedValue = value;
             if (typeof value === 'string') {
@@ -2154,7 +2300,7 @@ class PluginManager extends EventEmitter {
                 if (trimmedValue.startsWith('{')) {
                     try {
                         const jsonObj = JSON.parse(trimmedValue);
-                        if (jsonObj && jsonObj.vcp_dynamic_fold) {
+                        if (jsonObj && jsonObj.vcp_dynamic_fold === true) {
                             parsedValue = jsonObj; // 保持对象形式以供折叠处理
                         }
                     } catch (e) {
@@ -2175,17 +2321,23 @@ class PluginManager extends EventEmitter {
                 }
             }
 
-            // 为分布式占位符添加服务器来源标识
-            this.staticPlaceholderValues.set(placeholder, { value: parsedValue, serverId: serverId });
-
-            if (this.debugMode) {
-                const logVal = typeof parsedValue === 'object' ? JSON.stringify(parsedValue) : parsedValue;
-                console.log(`[PluginManager] Updated distributed placeholder ${placeholder} from ${serverName}: ${logVal.substring(0, 100)}${logVal.length > 100 ? '...' : ''}`);
-            }
+            nodes = 0;
+            if (!bounded(parsedValue) || Buffer.byteLength(JSON.stringify(parsedValue)) > 16 * 1024) return false;
+            // 保留已存在的同节点键形态；新值统一存为无括号键。
+            const storedKey = aliases.find(alias => owned.has(alias)) || placeholder;
+            staged.set(placeholder, { storedKey, value: parsedValue });
         }
 
-        // 强制日志记录分布式静态占位符更新
-        console.log(`[PluginManager] Updated ${Object.keys(placeholders).length} static placeholders from distributed server ${serverName}.`);
+        const additions = [...staged.values()].filter(item => !owned.has(item.storedKey)).length;
+        if (owned.size + additions > 64 || distributedCount + additions > 512) return false;
+
+        for (const { storedKey, value } of staged.values()) {
+            this.staticPlaceholderValues.set(storedKey, { value, serverId });
+        }
+        if (this.debugMode) {
+            console.log(`[PluginManager] Updated ${staged.size} distributed static placeholders (${serverId}).`);
+        }
+        return true;
     }
 
     // 新增：清理分布式静态占位符
