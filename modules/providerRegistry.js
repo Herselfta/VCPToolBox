@@ -63,7 +63,8 @@ class ProviderRegistry {
                 // url/key 允许留空（default 占位 = 回退 env）；类型强制 string
                 const url = typeof entry.url === 'string' ? entry.url : '';
                 const key = typeof entry.key === 'string' ? entry.key : '';
-                next.set(name, { url, key });
+                const displayName = typeof entry.displayName === 'string' ? entry.displayName : '';
+                next.set(name, { url, key, displayName });
             }
         }
 
@@ -125,7 +126,8 @@ class ProviderRegistry {
         const customApiKey = headers['x-vcp-api-key'] || headers['x-upstream-api-key'];
         const providerName = headers['x-vcp-provider'];
 
-        if (providerName) {
+        // 保留名 'default'：显式走 env 回退（与 providers.json 的 default 占位语义一致），不当作未注册名报错
+        if (providerName && providerName !== 'default') {
             const resolved = this.resolve(providerName);
             if (!resolved) {
                 return {
@@ -165,7 +167,19 @@ class ProviderRegistry {
     list() {
         const out = {};
         for (const [name, entry] of this.providers.entries()) {
-            out[name] = { url: entry.url, key: entry.key };
+            out[name] = { url: entry.url, key: entry.key, displayName: entry.displayName };
+        }
+        return out;
+    }
+
+    /**
+     * 非敏感列表：仅 name + displayName，不含 url/key。供前端选择服务商使用。
+     * @returns {{name:string, displayName:string}[]}
+     */
+    listPublic() {
+        const out = [];
+        for (const [name, entry] of this.providers.entries()) {
+            out.push({ name, displayName: entry.displayName || name });
         }
         return out;
     }
@@ -185,7 +199,8 @@ class ProviderRegistry {
                 if (!entry || typeof entry !== 'object') continue;
                 const url = typeof entry.url === 'string' ? entry.url.trim() : '';
                 const key = typeof entry.key === 'string' ? entry.key.trim() : '';
-                next.set(name, { url, key });
+                const displayName = typeof entry.displayName === 'string' ? entry.displayName.trim() : '';
+                next.set(name, { url, key, displayName });
             }
         }
         await this._persistToFile(next);
@@ -213,6 +228,7 @@ class ProviderRegistry {
         const providersObj = {};
         for (const [name, entry] of nextMap.entries()) {
             providersObj[name] = { url: entry.url, key: entry.key };
+            if (entry.displayName) providersObj[name].displayName = entry.displayName;
         }
         doc.providers = providersObj;
 

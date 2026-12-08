@@ -902,6 +902,17 @@ app.use(specialModelRouter);
 
 
 
+// 非敏感服务商列表：供前端渲染"选择后端服务商"。仅 name+displayName，不含 key。
+// 与 /v1/models 同层，自动受上方 Bearer 中间件保护（req.headers.authorization === Bearer <serverKey>）。
+app.get('/v1/providers', (req, res) => {
+    try {
+        res.json({ providers: providerRegistry.listPublic() });
+    } catch (error) {
+        console.error('[VCPToolBox - /v1/providers] Failed to list providers:', error.message);
+        res.status(500).json({ error: 'Failed to list providers' });
+    }
+});
+
 app.get('/v1/models', async (req, res) => {
     const { default: fetch } = await import('node-fetch');
     let agent = undefined;
