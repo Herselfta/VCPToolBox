@@ -30,3 +30,4 @@ Thumbs.db
 
 # 构建临时文件
 *.tmp
+*.node.locked
