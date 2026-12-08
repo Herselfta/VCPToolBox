@@ -12,6 +12,7 @@ VCPToolBox 是以 Node.js 为核心的 AI 中间层：大型插件运行时（`P
 - `docs/DOCUMENTATION_INDEX.md` — 全景技术文档导航
 - `docs/agents/*.md` — 工程技能读取/写入的契约（issue-tracker / triage-labels / domain）
 - `docs/adr/` — 架构决策记录（见下索引）
+- `docs/OPEN_ISSUES.md` — 开放问题台账（跨批未决问题/挂账的唯一落点）
 
 ## 术语表（Glossary）
 
