@@ -260,6 +260,8 @@ API_URL=https://api.openai.com
 
 #### 3.1.12 系统提示词变量
 
+> **真源边界（跨仓）**：各 Agent 主提示词本体在**前端 VCPChat**——`AppData/Agents/<id>/config.json` 的 `systemPrompt`/`originalSystemPrompt` 字段（`Promptmodules/` 三模式编辑，共享积木块存 `AppData/global_prompt_warehouse.json`，预设存 `AppData/systemPromptPresets/`）。发送时前端（`Groupmodules/groupchat.js`）将其组装为 `role: system` 消息推给本仓后端。本节变量是后端**注入/展开**内容：`modules/messageProcessor.js` 展开 `{{Tar*}}`/`{{Var*}}`/`{{Sar*}}`，`KnowledgeBaseManager.js` 展开 `[[…::TagMemo]]` RAG 占位符。后端 `Agent/*.txt` + `agent_map.json` 仅服务 `{{agent:别名}}` 机制，不是前端角色提示词真源。
+
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `TarSysPrompt` | string | 核心系统提示词模板 |
