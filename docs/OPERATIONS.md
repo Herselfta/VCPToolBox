@@ -689,6 +689,23 @@ node --inspect server.js
 # 然后使用 Chrome DevTools 连接
 ```
 
+### 6.5 工具交付三层验证
+
+交付或启用新工具、排查「提示词里有工具却用不了」时，按三层逐层验证——**上一层通过不代表下一层通过**：
+
+| 层 | 验证内容 | 验证方式 | 常见假通过 |
+|----|---------|---------|-----------|
+| ① 占位符 | `{{VCPxxx}}` 能否解析 | 查 config.env / toolbox_map.json / 插件 manifest 的定义 | 解析通过 ≠ 插件已加载 |
+| ② 目录 | 动态目录是否认为工具可用 | `GET /admin_api/dynamic-tools/state`（Basic Auth） | `available=True` 只查 enabled+online，**不查密钥** |
+| ③ 密钥 | 插件所需密钥是否齐备 | 对照插件 `config.env.example` 与根 `config.env` | 目录显示可用 ≠ 实际调用能成功 |
+
+配套事实：
+
+- 插件密钥优先读 `Plugin/<name>/config.env`，无则回落根 `config.env`。
+- `plugin-manifest.json.block` 后缀 = 插件被禁用，不进动态目录。
+- `config/tool-call-records.sqlite3` 未开记录时 0 行，历史失败不留痕——「没有失败记录」不等于「没被调用过」。
+- 动态目录可能出现磁盘上已不存在的僵尸记录（lastSeenAt 仍刷新），以磁盘为准。
+
 ---
 
 ## 7. 性能监控
