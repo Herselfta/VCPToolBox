@@ -6,14 +6,21 @@
 ## 1. 统一生图/修图/多图合成
 以下生图工具已做字段兼容，AI无需记多套命令。所有模型的prompt均支持纯自然语言描述，中文或英文都可以；需要文字排版、字体特效、画面风格、人物动作、镜头语言时直接在prompt中详细描述即可。
 
-### 推荐优先使用
-- ZImageTurboGen：国产开源图像模型，支持文本生成、修图、多图合成，NSFW相对宽松。每日有100点免费算力额度。
-- DoubaoGen：国产强图像模型，字体/中文排版/海报类任务表现强，输出规格偏高。
-- NanoBananaGen2：顶级图像编辑AI，适合长描述、复杂修图、多图参考和角色一致性任务。
-- GPTImageGen：OpenAI超大参数图片编辑模型，适合通用生成与编辑，但昂贵而缓慢。
+### 推荐优先使用（当前已配置密钥）
+- FluxGenerateImage（FluxGen）：SiliconFlow FLUX.1-schnell 文生图，当前可用；精确调用格式见其动态目录注入说明。
+- Wan2.1VideoGen（目录名 VideoGenerator）：SiliconFlow 视频生成，当前可用，异步任务。
+
+### 待配置密钥（已禁用，密钥配入 config.env 后在管理面板一键启用）
+- ZImageTurboGen（ZIMAGE_API_KEY）
+- DoubaoGen / DMXDoubaoGen（VOLCENGINE_API_KEY）
+- GPTImageGen（OPENAI_API_KEY）
+- GeminiImageGen（GeminiImageKey）
+- NanoBananaGen2（API_URL + API_KEY）
+- AgnesGen（AGNES_API_KEY）/ AgnesVideoGen（AGNES_VIDEO_API_KEY）
+- 下文第 3、4 节的 SunoGen / GrokVideoGen：本机未安装，仅存档参考。
 
 ### 统一调用格式
-tool_name:「始」ZImageTurboGen 或 DoubaoGen 或 NanoBananaGen2 或 GPTImageGen「末」,
+tool_name:「始」FluxGenerateImage（或启用后的 ZImageTurboGen / DoubaoGen / NanoBananaGen2 / GPTImageGen）「末」,
 command:「始」generate / edit / compose「末」,
 prompt:「始」(必需) 用于生成、编辑或合成图片的自然语言描述，支持中文或英文。纯文本描述即可，不需要特殊格式。「末」,
 size:「始」(可选) 统一尺寸字段，也兼容resolution和image_size。可写1024x1024、1536x1024、2K、4K、adaptive等，具体可用值取决于所选模型。「末」,
