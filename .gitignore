@@ -159,6 +159,8 @@ tag-processor-config.env
 providers.json
 # 多模态识别 JSON 真相源（首启自动生成；私密提示词不应入库）
 multimodal-config.json
+# 模型提示词注入/替换 JSON 真相源（首启从 config.env 自动迁移生成；私密规则不应入库）
+sarprompt.json
 
 # ===== 运行时数据 / 缓存 =====
 *.sqlite
@@ -269,6 +271,7 @@ image/zimagegen/
 
 # MediaRenderer 与 AgnesVideoGen 渲染/生成输出
 image/media-renderer/
+image/tool-call-records/
 file/media-renderer/
 file/agnesvideogen/
 file/mimo-dubbing/
@@ -352,3 +355,7 @@ Plugin/MimoDubbing/presets.json
 
 # MemoryThread persisted requests and raw chunks
 /MemoryThreadArchive/
+
+# ShadowDistributedRouter 运行时设备别名与 IP 映射表（保留 .example 模板）
+Plugin/ShadowDistributedRouter/device-aliases.json
+!Plugin/ShadowDistributedRouter/device-aliases.json.example

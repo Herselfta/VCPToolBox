@@ -1,6 +1,7 @@
 // modules/chatCompletionHandler.js
 const messageProcessor = require('./messageProcessor.js');
 const providerRegistry = require('./providerRegistry.js');
+const { createNodeToolScope } = require('./nodeToolScope');
 const vcpInfoHandler = require('../vcpInfoHandler.js');
 const contextManager = require('./contextManager.js');
 const contextBudget = require('./contextBudget.js');
@@ -18,6 +19,7 @@ const https = require('https');
 const finalContextStore = require('./finalContextStore.js');
 const conversationShadow = require('./conversationShadow.js');
 const { withStreamUsage } = require('./streamUsageOption.js');
+const { normalizeChatOptions } = require('./geminiContextImages.js');
 
 // 多模态配置真相源（JSON 优先 + 热更新），用于在请求时动态拉取 MultiModalForceTranslateModels
 let multiModalConfigStore = null;
@@ -73,6 +75,58 @@ function normalizeClientIp(ip) {
     return ip.substr(7);
   }
   return ip || 'unknown';
+}
+
+function createCompactionKeepAlive({
+  res,
+  signal,
+  stream,
+  isAborted = () => Boolean(signal?.aborted),
+  onPulse = null,
+  intervalMs = 10000,
+  setIntervalFn = setInterval,
+  clearIntervalFn = clearInterval,
+}) {
+  let compactionTimer = null;
+  const stop = () => {
+    if (compactionTimer !== null) {
+      clearIntervalFn(compactionTimer);
+      compactionTimer = null;
+    }
+    signal?.removeEventListener?.('abort', stop);
+    res?.off?.('close', stop);
+    res?.off?.('finish', stop);
+  };
+  const start = () => {
+    if (!stream || compactionTimer !== null || res.headersSent ||
+        res.writableEnded || res.destroyed || isAborted()) return;
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    const pulse = () => {
+      if (res.writableEnded || res.destroyed || isAborted()) {
+        stop();
+        return;
+      }
+      onPulse?.();
+      if (res.writableNeedDrain) return;
+      try {
+        res.write(': vcp-compaction-keepalive\n\n');
+        res.flush?.();
+      } catch (_) {
+        stop();
+      }
+    };
+    compactionTimer = setIntervalFn(pulse, intervalMs);
+    compactionTimer.unref?.();
+    signal?.addEventListener?.('abort', stop, { once: true });
+    res.once?.('close', stop);
+    res.once?.('finish', stop);
+    pulse();
+  };
+  return { start, stop };
 }
 
 class ResponseReplayCache {
@@ -466,7 +520,19 @@ async function fetchWithRetry(
     Number.isFinite(Number(retries)) && Number(retries) > 0 ? Math.floor(Number(retries)) : 1,
     Array.isArray(modelFallbackCandidates) ? modelFallbackCandidates.length : 0
   );
+  let previousModel;
+  let attemptOptions;
   for (let i = 0; i < maxAttempts; i++) {
+    const model = modelFallbackCandidates?.[Math.min(i, modelFallbackCandidates.length - 1)];
+    if (!attemptOptions || model !== previousModel) {
+      options.signal?.throwIfAborted();
+      // Always branch from the original context when switching fallback models.
+      // Preparation errors are local: do not retry them as network failures.
+      attemptOptions = await normalizeChatOptions(
+        applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode), model
+      );
+      previousModel = model;
+    }
     // 为每次尝试创建独立的中止控制器，用于超时保护
     const attemptController = new AbortController();
     let didTimeout = false;
@@ -495,7 +561,6 @@ async function fetchWithRetry(
     };
 
     try {
-      const attemptOptions = applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode);
       attempt = timelineTrace?.nextAttempt();
       timelineTrace?.emit('upstream_fetch_started', { attempt });
       // 断点压缩：存档要复用实际发出的模型和请求体（见 vcpLoop/breakpointCompaction.js）。
@@ -518,7 +583,15 @@ async function fetchWithRetry(
         timelineTrace.emit('upstream_headers_received', { attempt, status: response.status });
       }
 
-      let shouldRetryStatus = response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429;
+      // 402 Payment Required：上游余额耗尽（如 MiniMax 的 insufficient balance 1008、
+      // 部分渠道的 quota exceeded）。这类失败换一张候选就能绕过，不进重试码会让默认模型
+      // 余额用光后整条链路直接硬失败。
+      // 但与 400 拒图同理：直连单模型时没有备胎，重试只会得到同样的 402，
+      // 所以要求确实存在可切换的候选，避免无谓重试与错误反馈被拖慢。
+      const balanceExhaustedWithFallback = response.status === 402
+        && Array.isArray(modelFallbackCandidates)
+        && modelFallbackCandidates.length > 1;
+      let shouldRetryStatus = response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429 || balanceExhaustedWithFallback;
       let retryMessage = response.statusText;
 
       // Gemini / NewAPI 偶发特殊空回：上游可能以 401 返回包含 token 的错误文本
@@ -835,6 +908,12 @@ class ChatCompletionHandler {
     };
 
     let clientIp = normalizeClientIp(req.ip);
+    const header = req.headers?.['x-vcp-node-callback'] ?? req.headers?.['x-aio-vcp-callback'];
+    if (header !== undefined) {
+      delete req.headers['x-vcp-node-callback'];
+      delete req.headers['x-aio-vcp-callback'];
+    }
+    const toolScope = createNodeToolScope(pluginManager, webSocketServer, header);
 
     const id = req.body.requestId || req.body.messageId;
     let originalBody = req.body;
@@ -890,7 +969,7 @@ class ChatCompletionHandler {
     // 请求独享，PluginManager 浅拷贝配置时仍保留此对象引用。
     requestPreprocessorConfig.tavernInteraction = {};
     const isOriginalRequestStreaming = originalBody.stream === true;
-    const responseCacheKey = this.responseReplayCache.buildKey(clientIp, id);
+    const responseCacheKey = this.responseReplayCache.buildKey(toolScope ? `${clientIp}:${toolScope.sourceServerId}` : clientIp, id);
 
     if (responseCacheKey && this.responseReplayCache.replay(responseCacheKey, req, res)) {
       return;
@@ -917,6 +996,25 @@ class ChatCompletionHandler {
 
     let clientDisconnectedAbortReason = null;
     let cleanupClientDisconnectListeners = () => {};
+    let lastActivityTouchMs = 0;
+    const touchRequestActivity = () => {
+      if (!id) return;
+      const now = Date.now();
+      if (now - lastActivityTouchMs < 1000) return;
+      lastActivityTouchMs = now;
+      const reqEntry = activeRequests?.get?.(id);
+      if (reqEntry) reqEntry.lastActivityAt = now;
+    };
+    // Blocking request-start compaction can outlast the client's HTTP headers timeout.
+    // Keep the downstream stream alive until the normal response handler takes over.
+    const { start: startCompactionKeepAlive, stop: stopCompactionKeepAlive } = createCompactionKeepAlive({
+      res,
+      signal: abortController.signal,
+      stream: isOriginalRequestStreaming,
+      isAborted: () => Boolean(abortController.signal.aborted || activeRequests?.get?.(id)?.aborted),
+      onPulse: touchRequestActivity,
+    });
+    let responseHandlerStarted = false;
     let finalizeResponseCacheRecorder = () => {};
     let interactionCompletion = null;
     let interactionOutcomeAccepted = false;
@@ -1083,11 +1181,12 @@ class ChatCompletionHandler {
 
       // --- VCPTavern 优先处理 ---
       // 在任何变量替换之前，首先运行 VCPTavern 来注入预设内容
+      const tavernRoles = require('./context/tavernRoles').createTavernRoles();
       let tavernProcessedMessages = originalBody.messages;
       if (pluginManager.messagePreprocessors.has('VCPTavern')) {
         if (DEBUG_MODE) console.log(`[Server] Calling priority message preprocessor: VCPTavern`);
         try {
-          tavernProcessedMessages = await pluginManager.executeMessagePreprocessor('VCPTavern', originalBody.messages, requestPreprocessorConfig);
+          tavernProcessedMessages = await pluginManager.executeMessagePreprocessor('VCPTavern', originalBody.messages, { ...requestPreprocessorConfig, registerTavernRole: tavernRoles.register });
         } catch (pluginError) {
           console.error(`[Server] Error in priority preprocessor VCPTavern:`, pluginError);
         }
@@ -1131,6 +1230,8 @@ class ChatCompletionHandler {
         }
       }
 
+      tavernRoles.resolve(tavernProcessedMessages, originalBody.model);
+      requestPreprocessorConfig.model = originalBody.model;
       // --- 纯文本模型强制翻译多模态 ---
       // 当语义路由 / ModelRedirect 解析后的真实后端模型命中
       // MultiModalForceTranslateModels 列表（不区分大小写、tag 子串匹配）时：
@@ -1158,7 +1259,7 @@ class ChatCompletionHandler {
       // 创建一个包含所有所需依赖的统一上下文
       throwIfRequestAborted();
       const processingContext = {
-        pluginManager,
+        pluginManager: toolScope || pluginManager,
         webSocketServer,
         cachedEmojiLists: this.config.cachedEmojiLists,
         detectors: this.config.detectors,
@@ -1424,11 +1525,13 @@ class ChatCompletionHandler {
       originalBody = nativeTools.body;
       let finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
       // 断点压缩：新的一句也是断点。过压缩线就和首轮一起发存档；过等待线先等存档拼好再发，消息改了就重建首轮请求。
-      if (await loopCompaction?.atRequestStart({
+      const compactedAtStart = await loopCompaction?.atRequestStart({
         body: finalUpstreamBody, messages: originalBody.messages,
+        onWait: startCompactionKeepAlive,
         upstream: { apiUrl: activeApiUrl, apiKey: activeApiKey, signal: abortController.signal },
-      })) {
-        throwIfRequestAborted();
+      });
+      throwIfRequestAborted();
+      if (compactedAtStart) {
         finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
       }
 
@@ -1497,16 +1600,19 @@ class ChatCompletionHandler {
       const isUpstreamStreaming =
         willStreamResponse && firstAiAPIResponse.headers.get('content-type')?.includes('text/event-stream');
 
-      if (!res.headersSent) {
+      throwIfRequestAborted();
+      if (!res.headersSent || (isOriginalRequestStreaming && firstAiAPIResponse.status !== 200)) {
         const upstreamStatus = firstAiAPIResponse.status;
 
         if (isOriginalRequestStreaming && upstreamStatus !== 200) {
           // If streaming was requested, but upstream returned a non-200 status (e.g., 400, 401, 502, 504),
           // we must return 200 OK and stream the error as an SSE chunk to prevent client listener termination.
-          res.status(200);
-          res.setHeader('Content-Type', 'text/event-stream');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.setHeader('Connection', 'keep-alive');
+          if (!res.headersSent) {
+            res.status(200);
+            res.setHeader('Content-Type', 'text/event-stream');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Connection', 'keep-alive');
+          }
 
           // Read the error body from the upstream response
           const errorBodyText = await firstAiAPIResponse.text();
@@ -1582,15 +1688,6 @@ class ChatCompletionHandler {
         res.setHeader('x-vcp-tool-loop-handoff', '1');
         res.flushHeaders?.();
       }
-      let lastActivityTouchMs = 0;
-      const touchRequestActivity = () => {
-        if (!id) return;
-        const now = Date.now();
-        if (now - lastActivityTouchMs < 1000) return;
-        lastActivityTouchMs = now;
-        const reqEntry = activeRequests.get(id);
-        if (reqEntry) reqEntry.lastActivityAt = now;
-      };
 
       // 存档复用主循环的上游地址、凭据和停止信号。
       loopCompaction?.bindUpstream({ apiUrl: activeApiUrl, apiKey: activeApiKey, signal: abortController.signal });
@@ -1600,14 +1697,22 @@ class ChatCompletionHandler {
         apiKey: activeApiKey,
         handoffGate,
         loopCompaction,
+        initialRequestBody: finalUpstreamBody,
         touchRequestActivity,
-        toolExecutor: this.toolExecutor,
+        pluginManager: toolScope || pluginManager,
+        toolExecutor: toolScope ? Object.assign(Object.create(this.toolExecutor), { pluginManager: toolScope }) : this.toolExecutor,
         ownsNativeVcpTools: nativeTools.owned,
         explicitlyHostedNativeFc: nativeTools.explicitlyHosted,
         ToolCallParser,
         abortController,
         originalBody,
         clientIp,
+        sourceServerName: (() => {
+          const rawHeader = req.headers?.['x-vcp-source-server-name'];
+          const rawVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+          if (!rawVal) return null;
+          try { return decodeURIComponent(String(rawVal).trim()) || null; } catch { return String(rawVal).trim() || null; }
+        })(),
         forceShowVCP,
         _refreshRagBlocksIfNeeded,
         fetchWithRetry: fetchUpstreamWithUsage,
@@ -1626,6 +1731,10 @@ class ChatCompletionHandler {
         requestPreprocessorConfig
       };
 
+      responseHandlerStarted = true;
+      if (isUpstreamStreaming) {
+        stopCompactionKeepAlive();
+      }
       const outcome = isUpstreamStreaming
         ? await new StreamHandler(context).handle(req, res, firstAiAPIResponse)
         : await new NonStreamHandler(context).handle(req, res, firstAiAPIResponse);
@@ -1642,12 +1751,15 @@ class ChatCompletionHandler {
       }
       if (error.name === 'ContextBudgetExceededError') {
         // 预算检查拦下的请求：没有发往上游，明确告诉客户端原因和数字。
-        if (!res.headersSent) {
+        const requestAborted = Boolean(abortController.signal.aborted || activeRequests?.get?.(id)?.aborted);
+        if (!requestAborted && !res.writableEnded && !res.destroyed && (!res.headersSent || isOriginalRequestStreaming)) {
           if (isOriginalRequestStreaming) {
-            res.status(200);
-            res.setHeader('Content-Type', 'text/event-stream');
-            res.setHeader('Cache-Control', 'no-cache');
-            res.setHeader('Connection', 'keep-alive');
+            if (!res.headersSent) {
+              res.status(200);
+              res.setHeader('Content-Type', 'text/event-stream');
+              res.setHeader('Cache-Control', 'no-cache');
+              res.setHeader('Connection', 'keep-alive');
+            }
             try {
               res.write(`data: ${JSON.stringify({
                 id: `chatcmpl-VCP-context-budget-${Date.now()}`,
@@ -1674,14 +1786,17 @@ class ChatCompletionHandler {
       // Only log full stack trace for non-abort errors
       console.error('处理请求或转发时出错:', error.message, error.stack);
 
-      if (!res.headersSent) {
+      const isPreHandlerEarlySseError = !responseHandlerStarted && isOriginalRequestStreaming && res.headersSent;
+      if (!res.writableEnded && !res.destroyed && (!res.headersSent || isPreHandlerEarlySseError)) {
         if (isOriginalRequestStreaming) {
-          // If streaming was requested but failed before headers were sent (e.g., fetchWithRetry failed),
+          // If streaming was requested but failed before response handler took over (e.g., fetchWithRetry failed),
           // send a 200 status and communicate the error via SSE chunks to prevent the client from stopping listening.
-          res.status(200);
-          res.setHeader('Content-Type', 'text/event-stream');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.setHeader('Connection', 'keep-alive');
+          if (!res.headersSent) {
+            res.status(200);
+            res.setHeader('Content-Type', 'text/event-stream');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Connection', 'keep-alive');
+          }
 
           const errorContent = `[ERROR] 代理服务器在连接上游API时失败，可能已达到重试上限或网络错误${error.providerName ? `（provider: ${error.providerName}）` : ''}: ${error.message}`;
 
@@ -1762,6 +1877,7 @@ class ChatCompletionHandler {
         }
       }
     } finally {
+      stopCompactionKeepAlive();
       // 断点压缩：回复结束（正常、失败、中止都到这里），记日志；交接闸门忙时这一句不算它的。
       loopCompaction?.atBreakpoint({ kind: 'reply_end', gateBusy: gateBusyAt({ handoffGate }) });
       loopCompaction?.noteReplyEnd();
@@ -1806,6 +1922,13 @@ class ChatCompletionHandler {
 // 暴露纯刷新入口供安全回归测试和内部复用；请求主链路仍通过 handler context 调用同一实现。
 Object.defineProperty(ChatCompletionHandler, 'refreshRagBlocksIfNeeded', {
   value: _refreshRagBlocksIfNeeded,
+  writable: false,
+  configurable: false,
+  enumerable: false
+});
+
+Object.defineProperty(ChatCompletionHandler, 'createCompactionKeepAlive', {
+  value: createCompactionKeepAlive,
   writable: false,
   configurable: false,
   enumerable: false

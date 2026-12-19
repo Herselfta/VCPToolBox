@@ -467,7 +467,8 @@ class DynamicToolRegistry {
 
     async buildInjection(options = {}) {
         if (!this.config.enabled) return '[Dynamic VCP Tools disabled]';
-        if (options.pluginManager && options.pluginManager !== this.pluginManager) {
+        const scope = options.pluginManager?.sourceServerId ? options.pluginManager : null;
+        if (!scope && options.pluginManager && options.pluginManager !== this.pluginManager) {
             this.pluginManager = options.pluginManager;
             this._bindPluginManagerEvents(this.pluginManager);
         }
@@ -477,8 +478,11 @@ class DynamicToolRegistry {
 
         const messages = options.messages || [];
         const queryText = extractMessageText(messages);
-        const directives = this._parseDirectives(queryText);
-        const available = this._getAvailableRecords();
+        // A same-name entry in the global catalog may describe another node's methods.
+        const available = scope
+            ? this._extractRecords(scope, new Date().toISOString()).filter(record => record.available)
+            : this._getAvailableRecords();
+        const directives = this._parseDirectives(queryText, available);
         if (available.length === 0) return 'Dynamic VCP Tools: no currently available tools.';
 
         const scored = available.map((record) => ({
@@ -535,9 +539,8 @@ class DynamicToolRegistry {
             lines.push(`- ... ${available.length - briefRecords.length} more tools hidden by maxBriefListItems.`);
         }
 
-        const expandedRecords = Array.from(expandedKeys)
-            .map((originKey) => this.catalog.get(originKey))
-            .filter((record) => record && record.available)
+        const expandedRecords = available
+            .filter((record) => expandedKeys.has(record.originKey))
             .sort((a, b) => {
                 const aForced = directives.tools.has(a.pluginName) || Array.from(directives.tools).some((name) => this._matchesToolName(a, name));
                 const bForced = directives.tools.has(b.pluginName) || Array.from(directives.tools).some((name) => this._matchesToolName(b, name));
@@ -767,7 +770,7 @@ class DynamicToolRegistry {
         const records = [];
 
         for (const manifest of pluginManager.plugins.values()) {
-            if (!manifest || !manifest.name) continue;
+            if (!manifest?.name || manifest.agentCallable === false) continue;
             const commands = asArray(manifest.capabilities?.invocationCommands);
             if (commands.length === 0) continue;
 
@@ -1304,7 +1307,7 @@ class DynamicToolRegistry {
         );
     }
 
-    _parseDirectives(text) {
+    _parseDirectives(text, available = this._getAvailableRecords()) {
         const directives = {
             categories: new Set(),
             tools: new Set()
@@ -1320,7 +1323,6 @@ class DynamicToolRegistry {
             directives.tools.add(match[1].trim());
         }
 
-        const available = this._getAvailableRecords();
         const lower = raw.replace(categoryRegex, ' ').replace(toolRegex, ' ').toLowerCase();
 
         // If the query explicitly mentions a tool's exact pluginName, force expand it
@@ -1393,7 +1395,9 @@ class DynamicToolRegistry {
     }
 
     _classificationFor(record) {
-        return this.categories.get(record.originKey) || this._fallbackClassify(record);
+        const cached = this.categories.get(record.originKey);
+        return cached && (!cached.sourceHash || cached.sourceHash === record.sourceHash)
+            ? cached : this._fallbackClassify(record);
     }
 
     _categoryMatches(actual, requested) {

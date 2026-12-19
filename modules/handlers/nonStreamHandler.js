@@ -110,10 +110,33 @@ async function readNonStreamResponseWithSemanticRetry({
     const upstreamAttempt = timelineTrace?.responses.get(response);
     timelineTrace?.emit('upstream_body_read_started', { attempt: upstreamAttempt });
     let arrayBuffer;
+    // 非流式没有增量可观测，整段正文要等 arrayBuffer 一次性返回，
+    // 因此用户侧完全没有「还在动」的迹象。这里挂一个静默计时，
+    // 超时就留下明确日志，便于事后判断是上游挂起还是本机问题。
+    // 阈值与流式侧同名环境变量族保持一致，可用 NONSTREAM_CONTENT_SILENCE_MS 覆盖。
+    const configuredSilence = Number(process.env.NONSTREAM_CONTENT_SILENCE_MS);
+    const CONTENT_SILENCE = Number.isFinite(configuredSilence) && configuredSilence > 0 ? configuredSilence : 120000;
+    let silenceTimer = null;
+    let silenceWarned = false;
+    const armSilence = () => {
+      if (silenceTimer) clearTimeout(silenceTimer);
+      silenceTimer = setTimeout(() => {
+        if (silenceWarned) return;
+        silenceWarned = true;
+        console.warn(
+          `[NonStream ContentSilence] ${label}: 上游已 ${CONTENT_SILENCE / 1000}s 未返回响应体 ` +
+          `(attempt ${attempt + 1}/${maxAttempts})。非流式无法中途通知客户端，建议改用流式输出。`
+        );
+        timelineTrace?.emit('upstream_body_read_silent', { attempt: upstreamAttempt, silenceMs: CONTENT_SILENCE });
+      }, CONTENT_SILENCE);
+    };
+    armSilence();
     try {
       arrayBuffer = await response.arrayBuffer();
+      if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
       timelineTrace?.emit('upstream_body_read_finished', { attempt: upstreamAttempt });
     } catch (error) {
+      if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
       const code = error?.code;
       const errorCode = typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined;
       timelineTrace?.emit('upstream_body_read_failed', { attempt: upstreamAttempt, errorCode });
@@ -126,7 +149,9 @@ async function readNonStreamResponseWithSemanticRetry({
         response,
         text: responseText,
         semanticRetryTriggered: attempt > 0,
-        semanticRetryExhausted: false
+        semanticRetryExhausted: false,
+        silenceWarned,
+        silenceSeconds: silenceWarned ? CONTENT_SILENCE / 1000 : 0
       };
     }
 
@@ -296,6 +321,11 @@ class NonStreamHandler {
     });
     firstAiAPIResponse = firstReadResult.response;
     const aiResponseText = firstReadResult.text;
+    // 非流式无法在等待中途通知用户，只能在拿到响应后把「曾经静默多久」补进正文，
+    // 让用户至少知道这一轮为什么慢，而不是以为系统坏了。
+    const nonStreamSilenceNotice = (firstReadResult.silenceWarned && firstReadResult.silenceSeconds)
+      ? `\n\n⚠️ 本轮上游曾 ${firstReadResult.silenceSeconds} 秒无任何返回，可能响应缓慢或中途卡顿。如后续仍无内容，建议改用流式输出。\n`
+      : '';
     const noteUpstreamUsage = (responseText, isInitial = false) => {
       try {
         const usage = JSON.parse(responseText)?.usage;
@@ -606,7 +636,7 @@ class NonStreamHandler {
         // 执行 Archery 调用
         const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
           try {
-            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop);
+            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
             const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
             if (isError) {
@@ -732,7 +762,7 @@ class NonStreamHandler {
         nonStreamActivityTimer.unref?.();
         let toolResults;
         try {
-          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop);
+          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
         } finally {
           clearInterval(nonStreamActivityTimer);
           touchRequestActivity?.();
@@ -860,7 +890,9 @@ class NonStreamHandler {
       recursionDepth++;
     } while (recursionDepth < maxRecursion && !(abortController && abortController.signal.aborted));
 
-    const finalContentForClient = conversationHistoryForClient.join('');
+    // 静默提示只加在给用户看的正文上，不污染 conversationHistoryForClient，
+    // 否则这条告警会随下一轮请求被当作助手发言送回上游。
+    const finalContentForClient = conversationHistoryForClient.join('') + nonStreamSilenceNotice;
     let finalJsonResponse;
     try {
       finalJsonResponse = nativeTerminalResponse || JSON.parse(aiResponseText);
@@ -871,7 +903,7 @@ class NonStreamHandler {
 
       if (!msg0) {
         finalJsonResponse.choices = [{ message: { content: finalContentForClient } }];
-        finalJsonResponse.choices[0].finish_reason = recursionDepth >= maxRecursion ? 'length' : 'stop';
+        finalJsonResponse.choices[0].finish_reason = recursionDepth >= maxRecursion ? 'tool-limit' : 'stop';
       } else {
         if (!preserveNativeToolTurn) {
           delete msg0.tool_calls;
@@ -885,7 +917,7 @@ class NonStreamHandler {
           removeReasoningFields(choice0);
         }
         if (recursionDepth >= maxRecursion) {
-          choice0.finish_reason = 'length';
+          choice0.finish_reason = 'tool-limit';
         } else if (preserveNativeToolTurn && ['tool_calls', 'function_call'].includes(choice0.finish_reason)) {
           // Keep native tool termination reason intact for downstream tool-calling clients.
         } else if (preserveNativeToolTurn) {
@@ -896,7 +928,7 @@ class NonStreamHandler {
       }
     } catch (e) {
       finalJsonResponse = {
-        choices: [{ index: 0, message: { role: 'assistant', content: finalContentForClient }, finish_reason: recursionDepth >= maxRecursion ? 'length' : 'stop' }]
+        choices: [{ index: 0, message: { role: 'assistant', content: finalContentForClient }, finish_reason: recursionDepth >= maxRecursion ? 'tool-limit' : 'stop' }]
       };
     }
 
@@ -908,7 +940,43 @@ class NonStreamHandler {
     if (writeChatLog) writeChatLog(originalBody, chatLogs);
     // OneRing 由主流程在整轮完成且响应发送完成后提交。
     if (!res.writableEnded && !res.destroyed) {
-      res.send(Buffer.from(JSON.stringify(finalJsonResponse)));
+      // A blocking checkpoint may have already opened SSE before an upstream JSON fallback.
+      if (res.headersSent && String(res.getHeader?.('Content-Type')).includes('text/event-stream')) {
+        try {
+          this.context.loopCompaction?.sendNoticeOnce?.(vcp_checkpoint => {
+            res.write(`data: ${JSON.stringify({
+              object: 'chat.completion.chunk',
+              model: originalBody.model,
+              choices: [{ index: 0, delta: {}, finish_reason: null }],
+              vcp_checkpoint,
+            })}\n\n`);
+          });
+        } catch { /* 通知失败不影响正文，接续时可重试 */ }
+        const toStreamDelta = message => {
+          if (!message || typeof message !== 'object') return undefined;
+          if (!Array.isArray(message.tool_calls)) return message;
+          return {
+            ...message,
+            tool_calls: message.tool_calls.map((toolCall, toolIndex) => (
+              toolCall && typeof toolCall === 'object'
+                ? { ...toolCall, index: toolCall.index ?? toolIndex }
+                : toolCall
+            )),
+          };
+        };
+        const chunk = {
+          ...finalJsonResponse,
+          object: 'chat.completion.chunk',
+          choices: (finalJsonResponse.choices ?? []).map(({ message, ...choice }, index) => ({
+            ...choice,
+            index: choice.index ?? index,
+            delta: toStreamDelta(message) ?? choice.delta ?? {},
+          })),
+        };
+        res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+      } else {
+        res.send(Buffer.from(JSON.stringify(finalJsonResponse)));
+      }
     }
     return {
       completed: completed && !abortController?.signal.aborted && !res.destroyed,

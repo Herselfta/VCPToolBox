@@ -20,6 +20,7 @@ export interface ConfigEntry {
   isCommentOrEmpty: boolean
   isMultilineQuoted: boolean
   type: 'string' | 'boolean' | 'integer'
+  group?: string
 }
 
 export type InvocationCommand = PluginInvocationCommand
@@ -55,7 +56,14 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
 
     return Object.keys(schema).map((key) => {
       const existing = configEntries.value.find((entry) => !entry.isCommentOrEmpty && entry.key === key)
-      const expectedType = normalizeSchemaType(schema[key])
+      const schemaDef = schema[key] as unknown
+      const declaredType = schemaDef && typeof schemaDef === 'object' && typeof (schemaDef as { type?: unknown }).type === 'string'
+        ? (schemaDef as { type: string }).type
+        : (typeof schemaDef === 'string' ? schemaDef : '')
+      const expectedType = normalizeSchemaType(declaredType)
+      const group = schemaDef && typeof schemaDef === 'object' && typeof (schemaDef as { group?: unknown }).group === 'string'
+        ? (schemaDef as { group: string }).group.trim()
+        : ''
       const fallback = defaults[key] ?? ''
       const rawValue = existing ? String(existing.value ?? '') : fallback
 
@@ -64,9 +72,28 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
         value: castEnvValue(rawValue, expectedType),
         isCommentOrEmpty: false,
         isMultilineQuoted: existing?.isMultilineQuoted ?? String(rawValue).includes('\n'),
-        type: expectedType
+        type: expectedType,
+        group
       } as ConfigEntry
     })
+  })
+
+  const DEFAULT_SCHEMA_GROUP = 'Schema 定义的配置'
+
+  const schemaGroups = computed(() => {
+    const groups: { name: string; entries: ConfigEntry[] }[] = []
+    const index = new Map<string, { name: string; entries: ConfigEntry[] }>()
+    for (const entry of schemaEntries.value) {
+      const name = entry.group || DEFAULT_SCHEMA_GROUP
+      let bucket = index.get(name)
+      if (!bucket) {
+        bucket = { name, entries: [] }
+        index.set(name, bucket)
+        groups.push(bucket)
+      }
+      bucket.entries.push(entry)
+    }
+    return groups
   })
 
   const customEntries = computed(() => configEntries.value.filter((entry) => {
@@ -154,7 +181,15 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
   }
 
   function getSchemaDescription(key: string): string {
-    return pluginData.value?.manifest.configSchemaDescriptions?.[key] || `Schema 定义: ${key}`
+    const explicitDesc = pluginData.value?.manifest.configSchemaDescriptions?.[key]
+    if (explicitDesc) {
+      return explicitDesc
+    }
+    const schemaEntry = pluginData.value?.manifest.configSchema?.[key]
+    if (schemaEntry && typeof schemaEntry === 'object' && typeof schemaEntry.description === 'string' && schemaEntry.description.trim()) {
+      return schemaEntry.description.trim()
+    }
+    return `Schema 定义: ${key}`
   }
 
   async function removeCustomField(key: string) {
@@ -451,6 +486,7 @@ export const usePluginConfigStore = defineStore('plugin-config', () => {
     hasEnvContent,
     hasConfigSchema,
     schemaEntries,
+    schemaGroups,
     customEntries,
     hasSchemaFields,
     hasCommentEntries,
