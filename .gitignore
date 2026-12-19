@@ -359,3 +359,17 @@ Plugin/MimoDubbing/presets.json
 # ShadowDistributedRouter 运行时设备别名与 IP 映射表（保留 .example 模板）
 Plugin/ShadowDistributedRouter/device-aliases.json
 !Plugin/ShadowDistributedRouter/device-aliases.json.example
+
+# ===== 本地私人 Agent / 人设草稿 / 预设 / 简报与本机杂项（严禁入库） =====
+.scratch/
+Plugin/AgentAssistant/config.json
+Plugin/AgentHeartbeat/config.json
+Plugin/AgentHeartbeat/heartbeats/
+Plugin/VCPTavern/presets/iris_daily.json
+Plugin/VCPTavern/presets/timeaware.json
+Plugin/IrisSecretary/
+Plugin/IrisSecretaryBriefing/
+TVStxt/IRIS_*.txt
+docs/OPEN_ISSUES.md
+desktop.ini
+folder_*.ico
